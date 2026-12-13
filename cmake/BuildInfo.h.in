@@ -1,0 +1,9 @@
+#pragma once
+
+namespace wfaw::build {
+inline constexpr char phase[] = "@WFAW_PHASE@";
+inline constexpr char milestone[] = "@WFAW_MILESTONE@";
+inline constexpr char features[] = "@WFAW_FEATURES@";
+inline constexpr char revision[] = "@WFAW_BUILD_REVISION@";
+inline constexpr char date[] = "@WFAW_BUILD_DATE@";
+}

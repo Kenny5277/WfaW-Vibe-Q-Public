@@ -1,0 +1,560 @@
+#pragma once
+#include "SaturationPresets.h"
+#include "RegionGraph.h"
+#include "SaturationStrip.h"
+
+namespace wfaw::saturation_diagnostic {
+
+class Editor final : public juce::AudioProcessorEditor, private juce::Timer
+{
+    static constexpr auto silent=juce::dontSendNotification;
+    static constexpr auto choices=musicalModels;
+    juce::AudioProcessor& owner;
+    std::unique_ptr<juce::AudioProcessorEditor> eq;
+    ui::EqEditor& equalizer;
+    Port& port;
+    std::atomic<unsigned>& active;
+    juce::UndoManager history;
+    Appearance look;
+    RegionGraph graph;
+    std::array<Strip,9> strips;
+    juce::Label brand,version,masterLabel,held,outputLabel,pending,details,info,qualityLabel,regionLabel,mixLabel;
+    Quiet eqTab{"EQ"},satTab{"SAT"},eqOff,satOff,copy{"Copy"},paste{"Paste"},undo{"Undo"},redo{"Redo"};
+    Quiet advanced{"Advanced"},match{"Match"},range{"Full"},focused{"Focused"},fold,collapse;
+    juce::ToggleButton pre{"Pre"},post{"Post"},comp{"Gain Compensation"};
+    MixBar master{true},regionMix{true};
+    std::array<Quiet,6> factors,swatches;
+    std::array<Quiet,3> modelsRow;
+    juce::ComboBox architecture,mapping,preset,bulk,model;
+    unsigned selected{1},ticks{};
+    bool onEq{},group{},first{},satHistory{},expanded{},folded=Appearance::read("folded.txt")==1,
+         collapsed=Appearance::read("collapsed.txt")==1;
+    int layoutMask{-1};
+    int feedback{};
+
+    struct Edit final : juce::UndoableAction
+    {
+        Port& target;
+        Settings before,after;
+        Edit(Port& p,const Settings& a,const Settings& b):target(p),before(a),after(b){}
+        bool perform() override { return apply(before,after); }
+        bool undo() override { return apply(after,before); }
+        bool apply(const Settings& from,const Settings& to)
+        {
+            bool success=false;
+            target.edit([&](auto& s)
+            {
+                if (s==from) { s=to; success=true; }
+            });
+            return success;
+        }
+        juce::UndoableAction* createCoalescedAction(juce::UndoableAction* other) override
+        {
+            auto* next=dynamic_cast<Edit*>(other);
+            if (next && &next->target==&target && next->before==after)
+                return new Edit(target,before,next->after);
+            return nullptr;
+        }
+    };
+    void notify()
+    {
+        owner.updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+    void gesture(bool start) { group=first=start; }
+    void modify(auto action)
+    {
+        const auto old=port.saved().settings;
+        auto next=old;
+        action(next);
+        if (!next.valid() || next==old) return;
+        if (!group || first) history.beginNewTransaction("Saturation");
+        first=false;
+        if (history.perform(new Edit(port,old,next))) { satHistory=true; notify(); }
+        refresh();
+    }
+    void region(unsigned i,const Mutation& action)
+    {
+        modify([&](auto& s){action(s.regions[i]);});
+    }
+    void choose(unsigned i)
+    {
+        selected=i;
+        refresh();
+    }
+    void message(const juce::String& text)
+    {
+        feedback=35;
+        version.setText(text,silent);
+    }
+    void navigation(bool forward)
+    {
+        if (onEq && !satHistory) equalizer.sharedHistory(forward);
+        else if (forward ? history.redo() : history.undo()) notify();
+        refresh();
+    }
+    void listen()
+    {
+        graph.traces(pre.getToggleState(),post.getToggleState());
+        graph.listen(!onEq && (pre.getToggleState() || post.getToggleState()) ? &port : nullptr);
+    }
+    void page(bool showEq)
+    {
+        onEq=showEq;
+        satHistory=false;
+        eq->setVisible(onEq);
+        for (auto* child : std::initializer_list<juce::Component*>{&graph,&pre,&post,&advanced,&focused,&range,
+             &comp,&match,&master,&masterLabel,&held,&regionLabel,&mixLabel,&regionMix,&collapse})
+            child->setVisible(!onEq);
+        for (auto& b : modelsRow) b.setVisible(!onEq);
+        eqTab.setToggleState(onEq,silent);
+        satTab.setToggleState(!onEq,silent);
+        layoutMask=-1;
+        listen();
+        resized();
+        refresh();
+    }
+public:
+    Editor(juce::AudioProcessor& p,std::unique_ptr<juce::AudioProcessorEditor> child,Port& controls,
+           std::atomic<unsigned>& quality)
+        :AudioProcessorEditor(p),owner(p),eq(std::move(child)),equalizer(static_cast<ui::EqEditor&>(*eq)),
+         port(controls),active(quality)
+    {
+        addAndMakeVisible(*eq);
+        for (auto* c : std::initializer_list<juce::Component*>{&brand,&version,&copy,&paste,&undo,&redo,
+             &eqTab,&satTab,&eqOff,&satOff,&masterLabel,&master,&held,&comp,&match,&outputLabel,
+             &equalizer.sharedOutput(),&advanced,&pre,&post,&pending,&range,&focused,&fold,&collapse,&graph,
+             &regionLabel,&mixLabel,&regionMix,&qualityLabel,&model,
+             &architecture,&mapping,&preset,&bulk,&details,&info}) addAndMakeVisible(*c);
+        for (auto* l : {&brand,&version,&masterLabel,&held,&outputLabel,&pending,&details,&info,&qualityLabel,&regionLabel,&mixLabel})
+        {
+            l->setFont(juce::Font(ui::sansFont(14.f)));
+            l->setColour(juce::Label::textColourId,juce::Colour(0xffcdccd1));
+        }
+        brand.setText("Vibe Q",silent);
+        brand.setFont(juce::Font(ui::sansFont(28.f)));
+        brand.setColour(juce::Label::textColourId,juce::Colours::white);
+        version.setFont(juce::Font(ui::sansFont(13.f)));
+        masterLabel.setText("Amount",silent);
+        mixLabel.setText("Mix",silent);
+        outputLabel.setText("Output",silent);
+        eqTab.setName("EQ page");
+        satTab.setName("Saturation page");
+        advanced.setName("Advanced");
+        eqTab.onClick=[this]{page(true);};
+        satTab.onClick=[this]{page(false);};
+        eqOff.dot=satOff.dot=true;
+        for (auto* button : {&eqOff,&satOff,&eqTab,&satTab})
+        {
+            button->flat=true;
+            button->addMouseListener(this,false);
+        }
+        eqOff.setName("Bypass EQ"); satOff.setName("Bypass Sat");
+        eqOff.onClick=[this]{port.bypassEq(!port.saved().eqBypass);notify();refresh();};
+        satOff.onClick=[this]{modify([](auto& s){s.neutral=!s.neutral;});};
+        comp.setClickingTogglesState(false);
+        comp.onClick=[this]{modify([](auto& s){s.compensation=!s.compensation;});};
+        match.onClick=[this]{port.match(active.load());refresh();};
+        master.setName("Master Saturation Mix");
+        master.setRange(0,100,.1);
+        master.setColour(juce::Slider::trackColourId,juce::Colours::white);
+        regionMix.setName("Selected region Mix");
+        regionMix.setRange(0,100,.1);
+        regionMix.onDragStart=[this]{gesture(true);};
+        regionMix.onDragEnd=[this]{gesture(false);};
+        regionMix.onValueChange=[this]
+        {
+            region(selected,[this](Region& r){r.mix=float(regionMix.getValue()*.01);});
+        };
+        master.setDoubleClickReturnValue(true,100);
+        master.onDragStart=[this]{gesture(true);};
+        master.onDragEnd=[this]{gesture(false);};
+        master.onValueChange=[this]{modify([&](auto& s){s.masterMix=unsigned(std::lround(10*master.getValue()));});};
+        undo.onClick=[this]{navigation(false);};
+        redo.onClick=[this]{navigation(true);};
+        copy.onClick=[this]
+        {
+            juce::MemoryBlock state;
+            owner.getStateInformation(state);
+            auto text=clipboard::encodeText(state);
+            if (text.isNotEmpty()) juce::SystemClipboard::copyTextToClipboard(text);
+            message(text.isEmpty() ? "Unavailable" : "Copied");
+        };
+        paste.onClick=[this]
+        {
+            const bool ok=clipboard::paste(owner,history,juce::SystemClipboard::getTextFromClipboard());
+            message(ok ? "Pasted" : "Invalid paste");
+            if (ok) { satHistory=true; selectEnabled(); }
+            else refresh();
+        };
+        pre.setName("Pre"); post.setName("Post");
+        pre.setToggleState(true,silent);
+        pre.onClick=post.onClick=[this]{listen();};
+        pending.setTooltip("Requested quality takes effect at the next host preparation");
+        focused.setName("Focused Drive");
+        range.setName("Full Drive");
+        focused.onClick=[this]{expanded=false;refresh();};
+        range.onClick=[this]{expanded=true;refresh();};
+        fold.setName("Fold inactive regions");
+        collapse.setName("Collapse saturation panels");
+        fold.onClick=[this]
+        {
+            folded=!folded;
+            if (!Appearance::save("folded.txt",int(folded))) message("Save failed");
+            layoutMask=-1;
+            refresh();
+        };
+        collapse.onClick=[this]
+        {
+            collapsed=!collapsed;
+            if (!Appearance::save("collapsed.txt",int(collapsed))) message("Save failed");
+            layoutMask=-1;
+            refresh();
+        };
+        advanced.onClick=[this]{advanced.setToggleState(!advanced.getToggleState(),silent);resized();refresh();};
+        for (unsigned i=0;i<6;++i)
+        {
+            auto& b=factors[i];
+            b.setButtonText(juce::String(1u<<i)+juce::String::charToString(0xd7));
+            b.setName("Quality "+juce::String(1u<<i));
+            b.onClick=[this,i]{modify([i](auto& s){s.level=i;});};
+            addAndMakeVisible(b);
+            auto& option=swatches[i];
+            option.setButtonText(palettes[i].name);
+            option.underline=true;
+            option.onClick=[this,i]
+            {
+                look.palette=i;
+                if (!Appearance::save("palette.txt",int(i))) message("Save failed");
+                refresh();
+            };
+            addChildComponent(option);
+        }
+        for (unsigned i=0;i<3;++i)
+        {
+            auto& b=modelsRow[i];
+            b.setButtonText(i==0 ? "Tape 8" : i==1 ? "Tape 9" : "Tanh");
+            b.setName("Region "+b.getButtonText());
+            b.algorithm=true;
+            b.onClick=[this,i]{region(selected,[i](Region& r){r.model=choices[i];});};
+            addAndMakeVisible(b);
+        }
+        const auto wire=[this](Strip& s)
+        {
+            s.choose=[this](unsigned i){choose(i);};
+            s.edit=[this](unsigned i,Mutation op){region(i,op);};
+            s.gesture=[this](bool start){gesture(start);};
+            addAndMakeVisible(s);
+        };
+        for (unsigned i=0;i<9;++i)
+        {
+            auto& s=strips[i];
+            s.setName(i ? "Region "+juce::String(i) : juce::String("Global"));
+            s.number.setName(s.getName());
+            s.enable.setName("Toggle region "+juce::String(i));
+            wire(s);
+        }
+        graph.select=[this](unsigned i){choose(i);};
+        graph.gesture=[this](bool start){gesture(start);};
+        graph.moveNode=[this](unsigned i,float hz,float db,bool toggle)
+        {
+            region(i,[=](Region& r){r.frequency=hz;r.driveDb=db;if(toggle)r.enabled=!r.enabled;});
+        };
+        graph.setWidth=[this](unsigned i,float q){region(i,[q](Region& r){r.q=q;});};
+        setupAdvanced();
+        setResizable(true,true);
+        setResizeLimits(800,574,1500,1034);
+        // Setting resize limits can already resize the embedded EQ.
+        setSize(960,663);
+        selectEnabled();
+        page(false);
+        startTimerHz(30);
+    }
+
+    ~Editor() override
+    {
+        stopTimer();
+        graph.listen(nullptr);
+        equalizer.sharedOutput().cancelGesture();
+        removeChildComponent(&equalizer.sharedOutput());
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override { repaint(); }
+    void mouseExit(const juce::MouseEvent&) override { repaint(); }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colour(0xff0a0a0b));
+        const auto tab=[&](const Quiet& dot,const Quiet& letters,bool selectedPage)
+        {
+            const bool hover=dot.isMouseOver() || letters.isMouseOver();
+            if (!hover && !selectedPage) return;
+            g.setColour(juce::Colour(hover ? 0xff39393b : 0xff262629));
+            g.fillRoundedRectangle(dot.getBounds().getUnion(letters.getBounds()).toFloat(),3.f);
+        };
+        tab(eqOff,eqTab,onEq);
+        tab(satOff,satTab,!onEq);
+        g.setColour(juce::Colour(0xff2b2b2e));
+        g.drawHorizontalLine(43,12.f,float(getWidth()-12));
+        const auto output=equalizer.sharedOutput().getBounds();
+        g.drawVerticalLine(output.getRight()+7,10.f,33.f);
+        if (!onEq)
+        {
+            const auto divider=mixLabel.getX()-5;
+            g.drawVerticalLine(divider,float(mixLabel.getY()+5),float(mixLabel.getBottom()-5));
+            const auto bar=collapse.getBounds();
+            g.drawHorizontalLine(bar.getCentreY(),12.f,float(bar.getX()-5));
+            g.drawHorizontalLine(bar.getCentreY(),float(bar.getRight()+5),float(getWidth()-12));
+            if (!collapsed)
+            {
+                const auto global=strips[0].getBounds();
+                g.drawVerticalLine(global.getX()-1,float(global.getY()),float(global.getBottom()));
+            }
+        }
+    }
+
+    void resized() override
+    {
+        auto body=getLocalBounds();
+        auto head=body.removeFromTop(44).reduced(12,7);
+        brand.setBounds(head.removeFromLeft(89));
+        qualityLabel.setBounds(head.removeFromLeft(38));
+        auto saturation=head.removeFromRight(63);
+        satOff.setBounds(saturation.removeFromLeft(23));
+        satTab.setBounds(saturation);
+        head.removeFromRight(5);
+        auto equalisation=head.removeFromRight(60);
+        eqOff.setBounds(equalisation.removeFromLeft(23));
+        eqTab.setBounds(equalisation);
+        head.removeFromRight(15);
+        equalizer.sharedOutput().setBounds(head.removeFromRight(75));
+        outputLabel.setBounds(head.removeFromRight(53));
+        for(auto* b : {&copy,&paste,&undo,&redo}) b->setBounds(head.removeFromLeft(52));
+        version.setBounds(head);
+        eq->setBounds(body);
+
+        auto panel=body.reduced(12,8);
+        auto toolbar=panel.removeFromTop(31);
+        pre.setBounds(toolbar.removeFromLeft(54));
+        post.setBounds(toolbar.removeFromLeft(60));
+        master.setBounds(toolbar.removeFromRight(std::clamp(getWidth()/6,133,197)));
+        masterLabel.setBounds(toolbar.removeFromRight(67));
+        toolbar.removeFromRight(10);
+        match.setBounds(toolbar.removeFromRight(54));
+        held.setBounds(toolbar.removeFromRight(171));
+        comp.setBounds(toolbar.removeFromRight(154));
+
+        auto context=panel.removeFromTop(28);
+        advanced.setBounds(context.removeFromRight(78));
+        auto center=context.withSizeKeepingCentre(403,26).withX((getWidth()-403)/2);
+        regionLabel.setBounds(center.removeFromLeft(44));
+        for (auto& b:modelsRow) b.setBounds(center.removeFromLeft(61).reduced(1,2));
+        center.removeFromLeft(8);
+        mixLabel.setBounds(center.removeFromLeft(31));
+        regionMix.setBounds(center);
+
+        if (advanced.getToggleState())
+        {
+            auto quality=panel.removeFromTop(25);
+            for (auto& b:factors) b.setBounds(quality.removeFromLeft(39));
+            pending.setBounds(quality);
+            auto line=panel.removeFromTop(26);
+            for (int j=0;j<6;++j) swatches[std::size_t(j)].setBounds(line.removeFromLeft(line.getWidth()/(6-j)));
+            auto tools=panel.removeFromTop(28);
+            model.setBounds(tools.removeFromLeft(121).reduced(2));
+            architecture.setBounds(tools.removeFromLeft(179).reduced(2));
+            mapping.setBounds(tools.removeFromLeft(142).reduced(2));
+            preset.setBounds(tools.removeFromLeft(148).reduced(2));
+            bulk.setBounds(tools.reduced(2));
+            auto footer=panel.removeFromTop(18);
+            details.setBounds(footer.removeFromLeft(footer.getWidth()/2));
+            info.setBounds(footer);
+        }
+        auto bottom=collapsed ? juce::Rectangle<int>{} : panel.removeFromBottom(136);
+        collapse.setBounds(panel.removeFromBottom(19).withSizeKeepingCentre(40,19));
+        if (!collapsed)
+        {
+            unsigned count{};
+            for (unsigned i=1;i<=8;++i) if (strips[i].isVisible()) ++count;
+            const auto globalWidth=folded ? std::max(155,bottom.getWidth()*2/int(count+2))
+                                          : bottom.getWidth()/5;
+            strips[0].setBounds(bottom.removeFromRight(globalWidth).withTrimmedLeft(4));
+            fold.setBounds(bottom.removeFromRight(22).withSizeKeepingCentre(22,34));
+            for (unsigned i=1;i<=8;++i)
+                if (strips[i].isVisible())
+                {
+                    strips[i].setBounds(bottom.removeFromLeft(bottom.getWidth()/int(count)).reduced(1,0));
+                    --count;
+                }
+        }
+        graph.setBounds(panel);
+        focused.setBounds(panel.getX()+121,panel.getY()+3,63,20);
+        range.setBounds(panel.getX()+185,panel.getY()+3,40,20);
+        focused.toFront(false);
+        range.toFront(false);
+    }
+
+private:
+    void setupAdvanced()
+    {
+        model.setName("Historical models");
+        models(model);
+        model.onChange=[this]
+        {
+            if (const auto id=model.getSelectedId()) region(selected,[id](Region& r){r.model=Model(id-1);});
+        };
+        architecture.setName("Tape processing architecture");
+        architecture.setTooltip("Select Tape processing architecture");
+        architecture.addItemList({"Native reference","Adapted rate-aware","Adapted guarded","Adapted quadratic","Optimized (experimental)"},1);
+        mapping.addItemList({"Tape only","Unity clipper","Proportional","Tape first","Anchor A","Anchor B","Anchor C"},1);
+        architecture.onChange=[this]{region(selected,[this](Region& b)
+            {b.tapeOptions.architecture=tape::Architecture(architecture.getSelectedId()-1);});};
+        mapping.onChange=[this]{region(selected,[this](Region& b)
+            {b.tapeOptions.mapping=tape::Mapping(mapping.getSelectedId()-1);});};
+        preset.setTextWhenNothingSelected("Diagnostic presets");
+        for (unsigned i=0;i<presets::library.size();++i) preset.addItem(presets::library[i].label,int(i+1));
+        preset.onChange=[this]
+        {
+            if (const auto id=preset.getSelectedId())
+            {
+                presets::load(owner,port,history,presets::library[std::size_t(id-1)]);
+                preset.setSelectedId(0,silent);
+                selectEnabled();
+            }
+        };
+        bulk.addItemList({"Architecture","Model","Drive","Mix"},1);
+        bulk.setTextWhenNothingSelected("Apply to enabled stages");
+        bulk.onChange=[this]
+        {
+            if (const auto id=bulk.getSelectedId())
+            {
+                presets::bulk(owner,port,history,selected,presets::Field(id-1));
+                bulk.setSelectedId(0,silent);
+                refresh();
+            }
+        };
+        details.setFont(juce::Font(ui::sansFont(12.f)));
+        info.setFont(juce::Font(ui::sansFont(12.f)));
+        info.setText("Tape DSP by Chris Johnson / Airwindows   |   MIT   |   Vibe Q adaptations",silent);
+    }
+    void selectEnabled()
+    {
+        const auto s=port.saved().settings;
+        if (!s.regions[selected].enabled)
+            for (unsigned n=1;n<=9;++n)
+                if (s.regions[n%9].enabled) {selected=n%9;break;}
+        refresh();
+    }
+    void refresh()
+    {
+        const auto prefs=port.saved();
+        const auto& s=prefs.settings;
+        const auto& r=s.regions[selected];
+        const auto& palette=palettes[look.palette];
+        if (!feedback) version.setText({},silent);
+        const bool local=!onEq || satHistory;
+        undo.setEnabled(local ? history.canUndo() : equalizer.historyReady(false));
+        redo.setEnabled(local ? history.canRedo() : equalizer.historyReady(true));
+        eqOff.setToggleState(!prefs.eqBypass,silent);
+        satOff.setToggleState(!s.neutral,silent);
+        const auto sectionColour=[](bool on){return juce::Colour(on ? 0xff9ad65d : 0xff77777c);};
+        eqOff.colour(sectionColour(!prefs.eqBypass)); eqTab.colour(sectionColour(!prefs.eqBypass));
+        satOff.colour(sectionColour(!s.neutral)); satTab.colour(sectionColour(!s.neutral));
+        const auto live=active.load();
+        qualityLabel.setText(factors[live].getButtonText(),silent);
+        comp.setToggleState(s.compensation,silent);
+        if (!master.isMouseButtonDown()) master.setValue(s.masterMix*.1,silent);
+        match.setEnabled(s.canMatch() && !s.neutral);
+        constexpr const char* status[]{"","Waiting","Capturing","Matched","Low signal","Canceled","Limit",
+            "Bypassed","Pending","Transport","Edited","EQ edited","Bypassed","Audition","No detector","Offline","Invalid"};
+        const auto result=unsigned(port.status());
+        juce::String gain="Held "+juce::String(prefs.held,2)+" dB";
+        if (!s.canMatch()) gain+="   /   Match off";
+        else if (result && result!=3) gain+="   /   "+juce::String(status[result]);
+        else if (s.compensation && !s.neutral && s.masterMix<1000)
+            gain+="   /   "+juce::String(s.appliedDb(prefs.held),2)+" dB applied";
+        if (port.overload()) gain+="   Peak!";
+        held.setText(gain,silent);
+        const bool open=!onEq && advanced.getToggleState();
+        for (auto* c : std::initializer_list<juce::Component*>{&bulk,&preset,&details,&info,&architecture,&mapping,&pending,&model})
+            c->setVisible(open);
+        int visibility=0;
+        for (unsigned i=0;i<9;++i)
+        {
+            const bool shown=!onEq && !collapsed && (!i || !folded || s.regions[i].enabled);
+            strips[i].setVisible(shown);
+            if (shown) visibility|=1<<i;
+        }
+        fold.setVisible(!onEq && !collapsed);
+        fold.caret=folded ? 2 : -2;
+        fold.setTooltip(folded ? "Restore inactive regions" : "Fold inactive regions");
+        collapse.caret=collapsed ? -1 : 1;
+        collapse.setTooltip(collapsed ? "Restore saturation panels" : "Collapse saturation panels");
+        fold.repaint(); collapse.repaint();
+        for (unsigned j=0;j<6;++j)
+        {
+            factors[j].setVisible(open);
+            factors[j].setToggleState(j==s.level,silent);
+            factors[j].underline=true;
+            factors[j].colour(juce::Colour(j==live ? 0xffffffff : 0xfff1c751));
+            swatches[j].setVisible(open);
+            swatches[j].setToggleState(j==look.palette,silent);
+        }
+        pending.setText(live==s.level ? "Oversampling" : factors[s.level].getButtonText()+" requested  /  "+factors[live].getButtonText()+" effective",silent);
+        if (onEq) return;
+
+        if (open)
+        {
+            model.setSelectedId(int(r.model)+1,silent);
+            architecture.setEnabled(saturation::airwindows(r.model));
+            mapping.setEnabled(saturation::airwindows(r.model));
+            architecture.setItemEnabled(3,r.model==Model::tape9);
+            architecture.setItemEnabled(4,r.model==Model::tape9);
+            architecture.setSelectedId(int(r.tapeOptions.architecture)+1,silent);
+            mapping.setSelectedId(int(r.tapeOptions.mapping)+1,silent);
+            details.setText(juce::String(build::phase)+" / "+build::revision+"   |   138 samples   |   "+factors[live].getButtonText()
+               +(port.overload() ? "   |   Peak above 0 dBFS" : "   |   "+juce::String(status[result])),silent);
+        }
+        for (unsigned i=0;i<3;++i)
+        {
+            modelsRow[i].colour(palette.ink(choices[i]));
+            modelsRow[i].setToggleState(r.model==choices[i],silent);
+        }
+        bool below=false;
+        for (unsigned i=0;i<9;++i)
+        {
+            const auto& b=s.regions[i];
+            below|=i && (b.enabled || i==selected) && b.driveDb < -6;
+            strips[i].update(i,b,palette,i==selected);
+        }
+        const bool full=expanded || below;
+        focused.setToggleState(!full,silent);
+        focused.setEnabled(!below);
+        range.setToggleState(full,silent);
+
+        graph.appearance(look.palette,full);
+        graph.update(s,selected,owner.getSampleRate());
+        const auto colour=palette.ink(r.model);
+        regionLabel.setText(selected ? juce::String(selected).paddedLeft('0',2) : "Global",silent);
+        for (auto* label : {&regionLabel,&mixLabel}) label->setColour(juce::Label::textColourId,colour);
+        regionMix.setColour(juce::Slider::trackColourId,colour);
+        regionMix.setColour(juce::Slider::textBoxTextColourId,colour);
+        if (!regionMix.isMouseButtonDown()) regionMix.setValue(100.*r.mix,silent);
+        if (layoutMask!=visibility)
+        {
+            layoutMask=visibility;
+            resized();
+            repaint();
+        }
+    }
+    void timerCallback() override
+    {
+        if (!isShowing()) return;
+        if (!onEq) graph.pull();
+        if (++ticks%3==0)
+        {
+            if (feedback) --feedback;
+            refresh();
+        }
+    }
+};
+}

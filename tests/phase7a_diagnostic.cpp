@@ -1,0 +1,928 @@
+#include "SaturationPresets.h"
+#include "ThresholdState.h"
+#if WFAW_SATURATION_CANDIDATES
+ #include "RegionGraph.h"
+ #include "SaturationStrip.h"
+ #include <complex>
+#endif
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
+
+namespace {
+thread_local bool watching{};
+thread_local unsigned allocations{};
+}
+
+void* operator new(std::size_t count)
+{
+    if (watching) ++allocations;
+    if (auto* p = std::malloc(std::max(count, std::size_t(1)))) return p;
+    throw std::bad_alloc{};
+}
+void* operator new[](std::size_t count) { return ::operator new(count); }
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete[](void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer); }
+
+namespace {
+using namespace wfaw::saturation_diagnostic;
+constexpr auto phase8Bytes = wfaw::state8::size;
+
+bool configure(juce::AudioProcessor& plugin, const Preferences& desired)
+{
+    juce::MemoryBlock state;
+    plugin.getStateInformation(state);
+    if (state.getSize() != phase8Bytes + trailerSize) return false;
+    const auto trailer = encode(desired);
+    std::memcpy(static_cast<std::uint8_t*>(state.getData()) + phase8Bytes, trailer.data(), trailer.size());
+    plugin.setStateInformation(state.getData(), int(state.getSize()));
+    return true;
+}
+
+template<class T>
+bool verify(unsigned level, int channels)
+{
+    std::unique_ptr<juce::AudioProcessor> instance(createPluginFilter());
+    auto& plugin = *instance;
+    if (plugin.getName() != product || plugin.getParameters().size() != 339
+        || plugin.getLatencySamples() != int(latency)) return false;
+    auto layout = plugin.getBusesLayout();
+    layout.inputBuses.set(0, channels == 1 ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo());
+    layout.inputBuses.set(1, juce::AudioChannelSet::stereo());
+    layout.outputBuses.set(0, layout.inputBuses[0]);
+    if (!plugin.setBusesLayout(layout)) return false;
+    plugin.setProcessingPrecision(std::is_same_v<T, double>
+        ? juce::AudioProcessor::doublePrecision : juce::AudioProcessor::singlePrecision);
+    Preferences prefs;
+    prefs.settings.level = level;
+    prefs.settings.regions[0].enabled = true;
+    prefs.settings.regions[0].driveDb = 24;
+    prefs.settings.regions[0].model = wfaw::saturation::Model::plate;
+    if (!configure(plugin, prefs)) return false;
+    juce::AudioBuffer<T> audio(channels + 2, 1025);
+    juce::MidiBuffer midi;
+    std::vector<T> reference(6144);
+    T difference{};
+    for (bool offline : {false, true})
+    {
+        plugin.setNonRealtime(offline);
+        plugin.setRateAndBufferSizeDetails(48000., 127);
+        plugin.prepareToPlay(48000., 127);
+        unsigned position{};
+        while (position < reference.size())
+        {
+            const auto count = int(std::min(reference.size() - position, offline ? std::size_t(1 + position % 211) : std::size_t(1025)));
+            audio.setSize(channels + 2, count, false, false, true);
+            for (int i = 0; i < count; ++i)
+            {
+                audio.setSample(0, i, T(.35 * std::sin((position + i) * .104)));
+                if (channels == 2) audio.setSample(1, i, T(0));
+                for (int c = channels; c < channels + 2; ++c) audio.setSample(c, i, T(.72));
+            }
+            watching = true;
+            plugin.processBlock(audio, midi);
+            watching = false;
+            for (int i = 0; i < count; ++i)
+            {
+                const auto value = audio.getSample(0, i);
+                if (!std::isfinite(value) || (channels == 2 && audio.getSample(1, i) != 0)) return false;
+                if (offline && value != reference[position + i]) return false;
+                if (!offline) reference[position + i] = value;
+                for (int c = channels; c < channels + 2; ++c) if (audio.getSample(c, i) != T(.72)) return false;
+                if (position + i > 3000)
+                    difference = std::max(difference, std::abs(value - T(.35 * std::sin((position + i - latency) * .104))));
+            }
+            position += count;
+        }
+        plugin.releaseResources();
+    }
+
+    juce::MemoryBlock saved;
+    plugin.getStateInformation(saved);
+    if (saved.getSize() != phase8Bytes + trailerSize) return false;
+    const auto* bytes = static_cast<const std::uint8_t*>(saved.getData());
+    const auto recalled = decode({bytes + phase8Bytes, trailerSize});
+    if (!recalled || recalled->settings != prefs.settings || difference < T(.02)) return false;
+    static_cast<std::uint8_t*>(saved.getData())[phase8Bytes + tag.size()] = 255;
+    plugin.setStateInformation(saved.getData(), int(saved.getSize()));
+    juce::MemoryBlock after;
+    plugin.getStateInformation(after);
+    const auto* afterBytes = static_cast<const std::uint8_t*>(after.getData());
+    const auto afterInvalid = decode({afterBytes + phase8Bytes, trailerSize});
+    if (!afterInvalid || afterInvalid->settings != prefs.settings) return false;
+
+    plugin.prepareToPlay(48000., 127);
+    audio.setSize(channels + 2, 281, false, false, true);
+    audio.clear();
+    audio.setSample(0, 266, T(.58));
+    plugin.processBlock(audio, midi);
+    audio.clear();
+    audio.setSample(channels, 0, T(.75));
+    plugin.processBlockBypassed(audio, midi);
+    if (audio.getSample(0, 266 + latency - 281) != T(.58)
+        || audio.getSample(channels, 0) != T(.75)) return false;
+    plugin.releaseResources();
+    return true;
+}
+
+bool qualityAndCapture()
+{
+    const auto storage = std::make_unique<RenderPath<double>>();
+    auto& render = *storage;
+    Control control;
+    control.preferences.settings.regions[0].enabled = true;
+    control.preferences.settings.regions[0].model = wfaw::saturation::Model::symmetric;
+    control.preferences.settings.regions[0].driveDb = 21;
+    render.prepare(48000., control);
+    render.startBlock(false, false, false, false, false, nullptr, 127);
+    Port port;
+    // Settling audio to establish a valid input/output pair.
+    const auto run = [&](unsigned first, unsigned end)
+    {
+        for (auto i = first; i < end; ++i)
+        {
+            const auto x = .35 * std::sin(i * .12);
+            render.process({x, 0.}, {x, 0.}, 1, 1., 1., 1.);
+        }
+        render.publish(port);
+    };
+    run(0, 4000);
+    control.match = 1;
+    render.select(control);
+    run(4000, 108000);
+    if (port.status() != MatchStatus::matched || port.saved().held < 1.f) return false;
+    const auto previous = port.saved().held;
+    control.match = 2;
+    render.select(control);
+    run(108000, 110000);
+    control.preferences.settings.level = 5;
+    render.select(control);
+    run(110000, 115000);
+    if (render.activeLevel() != 0 || port.saved().held != previous
+        || port.status() != MatchStatus::qualityPending) return false;
+    render.reset();
+    if (render.activeLevel() != 0) return false;
+    render.prepare(48000., control);
+    return render.activeLevel() == 5;
+}
+
+bool clipboardAndLegacy()
+{
+    const auto fail = [](const char* stage) { std::cerr << "Settings verification failed at " << stage << '\n'; return false; };
+    std::unique_ptr<juce::AudioProcessor> first(createPluginFilter()), second(createPluginFilter()), reference(createPluginFilter());
+    juce::MemoryBlock initial, configured, destination, recalledDestination, roundTrip;
+    first->getStateInformation(initial);
+    for (auto* p : first->getParameters())
+    {
+        const auto* id = dynamic_cast<const juce::AudioProcessorParameterWithID*>(p);
+        if (id && id->paramID == "band.01.gainDb") p->setValueNotifyingHost(.67f);
+    }
+    Preferences prefs;
+    prefs.held = 28.125f;
+    prefs.settings.level = 5;
+    prefs.settings.compensation = true;
+    auto& region = prefs.settings.regions[8];
+    region = {4321.678f, 4.231f, 23.2f, .732f, wfaw::saturation::Model::tape9,
+              wfaw::routing::Placement::side, true};
+    region.tapeOptions = {wfaw::tape::Architecture::quadratic, wfaw::tape::Mapping::anchorB};
+    prefs.settings.regions[7].model = wfaw::saturation::Model::tape8;
+    prefs.settings.regions[7].tapeOptions.architecture = wfaw::tape::Architecture::optimized;
+    if (!configure(*first, prefs)) return fail("initial state");
+    first->getStateInformation(configured);
+    const auto json = clipboard::encodeText(configured);
+    if (json.isEmpty()) return fail("Copy");
+    const auto parsed = clipboard::decodeText(json);
+    if (!parsed) return fail("JSON validation");
+    if (*parsed != configured) return fail("JSON round trip");
+
+    juce::UndoManager undo;
+    second->getStateInformation(destination);
+    // The existing EQ loader maps physical values through normalized float
+    // host controls. Compare Undo to that same complete factory-state recall.
+    reference->setStateInformation(destination.getData(), int(destination.getSize()));
+    reference->getStateInformation(recalledDestination);
+    std::vector<float> priorParameters;
+    for (auto* parameter : second->getParameters()) priorParameters.push_back(parameter->getValue());
+    if (!clipboard::paste(*second, undo, json)) return fail("Paste");
+    second->getStateInformation(roundTrip);
+    if (roundTrip != configured)
+    {
+        auto a = static_cast<const std::uint8_t*>(roundTrip.getData());
+        auto b = static_cast<const std::uint8_t*>(configured.getData());
+        if (roundTrip.getSize() == configured.getSize())
+            std::cerr << "First restored byte difference: " << std::distance(a, std::mismatch(a, a + roundTrip.getSize(), b).first) << '\n';
+        return fail("restored Paste state");
+    }
+    if (!clipboard::paste(*second, undo, json)) return fail("repeat Paste");
+    const juce::String badInputs[] = {
+        json + "x", json.replace("\"version\": 1", "\"version\": 2"),
+        json.replace("\"tape9\"", "\"invalid\""), json.replace("28.125", "30.1"),
+        json.replace("\"slot\": 8", "\"slot\": 7"),
+        json.replace("\"slot\": 8", "\"slot\": 8, \"slot\": 8")
+    };
+    for (unsigned i = 0; i < std::size(badInputs); ++i)
+        if (badInputs[i] == json || clipboard::paste(*second, undo, badInputs[i]))
+        {
+            std::cerr << "Rejected fixture index " << i << '\n';
+            return fail("invalid Paste");
+        }
+    second->getStateInformation(roundTrip);
+    if (roundTrip != configured || !undo.undo()) return fail("atomic rejection or Undo");
+    second->getStateInformation(roundTrip);
+    if (roundTrip != recalledDestination) return fail("Undo restore");
+    for (std::size_t index = 0; index < priorParameters.size(); ++index)
+        if (second->getParameters()[int(index)]->getValue() != priorParameters[index]) return fail("Undo host parameter");
+    if (!undo.redo()) return fail("Redo");
+    second->getStateInformation(roundTrip);
+    if (roundTrip != configured) return fail("Redo restore");
+
+    const auto* current = static_cast<const std::uint8_t*>(initial.getData()) + phase8Bytes;
+    juce::MemoryBlock legacy(initial.getData(), phase8Bytes);
+    std::array<std::uint8_t, legacyTrailerSize> trailer{};
+    std::copy_n(current, 8, trailer.begin());
+    trailer[4] = 1;
+    for (unsigned i = 0; i < wfaw::saturation::regionCount; ++i)
+        std::copy_n(current + 8 + 21 * i, 19, trailer.begin() + 8 + 19 * i);
+    legacy.append(trailer.data(), trailer.size());
+    second->setStateInformation(legacy.getData(), int(legacy.getSize()));
+    second->getStateInformation(roundTrip);
+    return roundTrip == recalledDestination || fail("legacy migration");
+}
+
+bool captureReasons()
+{
+    Port port;
+    const auto path = std::make_unique<RenderPath<float>>();
+    auto control = *port.read();
+    path->prepare(48000., control);
+    const auto check = [&](bool offline, bool audition, bool missing, bool bypassed, bool edited, MatchStatus expected)
+    {
+        port.match(0);
+        path->select(*port.read());
+        path->startBlock(offline, audition, missing, bypassed, edited, nullptr, 128);
+        path->publish(port);
+        if (port.status() == expected) return true;
+        std::cerr << "Match cause expected " << unsigned(expected) << ", got " << unsigned(port.status()) << '\n';
+        return false;
+    };
+    if (!check(true, true, true, true, true, MatchStatus::bypass)
+        || !check(false, true, true, false, false, MatchStatus::audition)
+        || !check(false, false, true, false, false, MatchStatus::missingDetector)
+        || !check(true, false, false, false, false, MatchStatus::offline)
+        || !check(false, false, false, false, true, MatchStatus::eqChanged)) return false;
+    struct PlayHead final : juce::AudioPlayHead
+    {
+        juce::Optional<PositionInfo> getPosition() const override { return position; }
+        PositionInfo position;
+    } playHead;
+    playHead.position.setIsPlaying(true);
+    playHead.position.setTimeInSamples(1000);
+    path->startBlock(false, false, false, false, false, &playHead, 128);
+    port.match(0);
+    path->select(*port.read());
+    playHead.position.setTimeInSamples(2000);
+    path->startBlock(false, false, false, false, false, &playHead, 128);
+    path->publish(port);
+    if (port.status() != MatchStatus::transport) return false;
+    port.edit([](auto& s) { s.level = 4; });
+    port.match(0);
+    path->publish(port);
+    if (port.status() != MatchStatus::qualityPending) return false;
+    const auto prepared = *port.read();
+    port.prepared(prepared.ticket);
+    if (port.status() != MatchStatus::idle) return false;
+    port.edit([](auto& s) { s.neutral = true; });
+    port.match(0);
+    path->select(*port.read());
+    path->publish(port);
+    if (port.status() != MatchStatus::neutral) return false;
+    path->startBlock(false, false, false, false, false, nullptr, 256);
+    float peak{};
+    for (unsigned i = 0; i < 256; ++i)
+        peak = std::max(peak, path->process({2., 0.}, {2., 0.}, 1, 1., 1., 1.)[0]);
+    path->publish(port);
+    return peak == 2.f && port.overload();
+}
+
+bool diagnosticPresets()
+{
+    using namespace wfaw;
+    std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+    Port port;
+    Preferences initial;
+    initial.settings.level = 4;
+    if (!configure(*plugin,initial)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    port.restore(initial);
+    juce::UndoManager history;
+    for (const auto& entry : presets::library)
+    {
+        const auto candidate = presets::make(entry.id,4);
+        const auto decoded = decode(encode(candidate));
+        if (!decoded || !candidate.settings.valid() || decoded->settings != candidate.settings
+            || decoded->held != candidate.held) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        if (!entry.flatEq)
+        {
+            if (!presets::load(*plugin,port,history,entry) || port.saved().settings != candidate.settings
+                || !history.undo() || port.saved().settings != initial.settings
+                || !history.redo() || port.saved().settings != candidate.settings || !history.undo()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        }
+    }
+    const auto& owner = *std::find_if(presets::library.begin(),presets::library.end(),
+        [](const auto& entry) { return entry.id == presets::Id::owner; });
+    const auto expected = presets::make(owner.id,4);
+    if (expected.held != 2.15f || !expected.settings.compensation
+        || expected.settings.regions[1].frequency != 3390 || expected.settings.regions[1].driveDb != 26.8f
+        || expected.settings.regions[2].frequency != 1081 || expected.settings.regions[2].q != .7f) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    juce::MemoryBlock before, after, recalled;
+    plugin->getStateInformation(before);
+    if (!presets::load(*plugin,port,history,owner)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    plugin->getStateInformation(after);
+    if (after.getSize() != state8::size + trailerSize) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    const auto* bytes = static_cast<const std::uint8_t*>(after.getData());
+    const auto flat = state8::decode({bytes,state8::size});
+    const auto restoredPreset = decode({bytes + state8::size,trailerSize});
+    if (!flat || flat->outputGainDb != 0 || flat->autoGain || flat->eq.bypass
+        || std::any_of(flat->eq.bands.begin(),flat->eq.bands.end(),[](const auto& band) { return band.present; })
+        || !restoredPreset || restoredPreset->settings != expected.settings || restoredPreset->held != expected.held
+        || !history.undo()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    plugin->getStateInformation(recalled);
+    if (recalled != before || !history.redo()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    plugin->getStateInformation(recalled);
+    if (recalled != after) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+
+    port.restore(expected);
+    for (auto field : {presets::Field::architecture,presets::Field::model,presets::Field::drive,presets::Field::mix})
+    {
+        auto setup = expected;
+        auto& source = setup.settings.regions[8]; // Disabled source can supply a value.
+        source.model = saturation::Model::tape9;
+        source.mix = .2f;
+        port.restore(setup);
+        auto changed = setup.settings;
+        for (auto& region : changed.regions) if (region.enabled) presets::copyField(region,source,field);
+        if (!presets::bulk(*plugin,port,history,8,field) || port.saved().settings != changed
+            || !history.undo() || port.saved().settings != setup.settings
+            || !history.redo() || port.saved().settings != changed) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    }
+
+    auto text = clipboard::encodeText(after);
+    juce::String diagnostic;
+    auto parsed = juce::JSON::parse(text);
+    parsed.getDynamicObject()->setProperty("eqState","invalid");
+    if (clipboard::paste(*plugin,history,juce::JSON::toString(parsed),&diagnostic)
+        || diagnostic != "Malformed EQ state payload") return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    plugin->getStateInformation(recalled);
+    if (recalled != after) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+
+    std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
+    if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+#if WFAW_SATURATION_CANDIDATES
+    if (juce::String(build::phase) != "7D.3" || juce::String(build::milestone) != "UI Refinement and Visual Integration")
+        return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
+    auto expectedSymmetric = presets::make(presets::Id::global8, 4);
+    expectedSymmetric.settings.regions[0].model = saturation::Model::symmetric;
+    if (symmetric.settings != expectedSymmetric.settings || symmetric.held != expectedSymmetric.held) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    auto find = [&](const juce::String& name) -> juce::Component*
+    {
+        for (auto* child : editor->getChildren()) if (child->getName()==name) return child;
+        return nullptr;
+    };
+    auto strip=[&](unsigned i){return dynamic_cast<Strip*>(find(i ? "Region "+juce::String(i) : juce::String("Global")));};
+    for (unsigned i=0;i<9;++i) if (!strip(i)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    strip(1)->number.onClick();
+    auto* modelMenu=dynamic_cast<juce::ComboBox*>(find("Historical models"));
+    constexpr std::array expectedMenuIds{8, 9, 2, 1, 3, 4, 5, 6, 7};
+    if (!modelMenu || modelMenu->getNumItems() != int(expectedMenuIds.size())) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    for (int i = 0; i < int(expectedMenuIds.size()); ++i)
+    {
+        const auto id = expectedMenuIds[std::size_t(i)];
+        if (modelMenu->getItemId(i) != id || !modelMenu->isItemEnabled(id)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        modelMenu->setSelectedId(id, juce::sendNotificationSync);
+        juce::MemoryBlock state;
+        plugin->getStateInformation(state);
+        if (state.getSize() != phase8Bytes + trailerSize) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        const auto* payload = static_cast<const std::uint8_t*>(state.getData()) + phase8Bytes;
+        const auto preferences = decode({payload, trailerSize});
+        if (!preferences || int(preferences->settings.regions[1].model) != id - 1) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    }
+    auto* graph=dynamic_cast<RegionGraph*>(find("Saturation regions"));
+    auto* global=&strip(0)->swatches[2];
+    auto* architecture=find("Tape processing architecture");
+    if (!graph || !global || !architecture || architecture->isVisible()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    auto readback = [&]
+    {
+        juce::MemoryBlock data;
+        plugin->getStateInformation(data);
+        return decode({static_cast<const std::uint8_t*>(data.getData())+phase8Bytes,trailerSize}).value().settings;
+    };
+    const auto prior=readback();
+    for (unsigned i=1;i<=8;++i)
+    {
+        auto* button=&strip(i)->number;
+        if (!button || !button->onClick) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        button->onClick();
+        strip(i)->swatches[i%2 ? 0 : 1].onClick();
+        if (readback().regions[i].model!=(i%2 ? saturation::Model::tape8 : saturation::Model::tape9)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    }
+    if (readback().regions[0]!=prior.regions[0]) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    global->onClick();
+    if (readback().regions[0].model!=saturation::Model::symmetric) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    auto& firstStrip=*strip(1);
+    firstStrip.number.onClick();
+    firstStrip.hz.setValueFromUser(1000);
+    firstStrip.drive.setValueFromUser(6);
+    firstStrip.q.setValueFromUser(2);
+    const auto beforeDrag=readback();
+    const auto point=graph->centre(1);
+    graph->begin(point);
+    graph->drag(point+juce::Point<float>(45.f,-15.f),false);
+    graph->gesture(false);
+    graph->widthAt(graph->centre(1),1.f,false);
+    const auto moved=readback();
+    if (moved.regions[1].frequency<=1000 || moved.regions[1].driveDb<=6 || moved.regions[1].q<=2) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    for (unsigned i=0;i<9;++i) if (i!=1 && moved.regions[i]!=beforeDrag.regions[i]) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    graph->place(graph->centre(1));
+    if (readback().regions[1].enabled==moved.regions[1].enabled) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    for (double rate : {44100.,48000.,96000.})
+        for (float freq : {120.f,1800.f,20000.f})
+            for (double probe : {100.,1600.,16000.})
+            {
+                saturation::Region r;
+                r.frequency=freq;
+                saturation::Extraction filter;
+                filter.set(freq,r.q,rate);
+                std::complex<double> response{};
+                for (int n=0;n<32768;++n)
+                    response+=filter.tick(n==0?1.:0.)*std::polar(1.,-2.*std::numbers::pi*probe*n/rate);
+                if (std::abs(std::abs(response)-extractionWeight(probe,r,rate))>1.e-7) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+            }
+    const auto press=[&](const char* name,bool on)
+    {
+        auto* button=dynamic_cast<juce::TextButton*>(find(name));
+        if (!button || !button->onClick) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        if (juce::String(name)!="Advanced") button->setToggleState(on,juce::dontSendNotification);
+        button->onClick();
+        return true;
+    };
+    if (!press("Bypass EQ",true)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    juce::MemoryBlock bypassed;
+    plugin->getStateInformation(bypassed);
+    auto roundTrip=clipboard::decodeText(clipboard::encodeText(bypassed));
+    if (!roundTrip || *roundTrip!=bypassed) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    const auto prefsOff=decode({static_cast<const std::uint8_t*>(bypassed.getData())+phase8Bytes,trailerSize});
+    if (!prefsOff || !prefsOff->eqBypass || plugin->getBypassParameter()->getValue()!=0.f) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    if (!press("Advanced",true) || !find("Quality 8")->isVisible() ||
+        !press("Bypass EQ",false) || !press("Bypass Sat",true) || !readback().neutral ||
+        !press("Bypass Sat",false) || !press("Quality 8",true) || readback().level!=3 || !press("Advanced",false) || find("Quality 8")->isVisible()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    if (readback().regions[8].enabled) strip(8)->enable.onClick();
+    strip(1)->number.onClick();
+    strip(8)->enable.onClick();
+    if (!strip(8)->selected || !readback().regions[8].enabled ||
+        !press("Region Tanh",true) || readback().regions[8].model!=saturation::Model::symmetric) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    strip(8)->drive.setValueFromUser(-32);
+    if (readback().regions[8].driveDb!=-32.f || graph->centre(8).y>=float(graph->getHeight()-28)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    auto* master=dynamic_cast<juce::Slider*>(find("Master Saturation Mix"));
+    if (!master) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    master->setValue(43.2,juce::sendNotificationSync);
+    if (readback().masterMix!=432) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    const auto layoutOnly=readback();
+    const auto height=graph->getHeight();
+    if (!press("Fold inactive regions",true) || !strip(8)->isVisible() ||
+        strip(3)->isVisible()!=layoutOnly.regions[3].enabled) return false;
+    if (!press("Collapse saturation panels",true) || graph->getHeight()<=height ||
+        strip(0)->isVisible() || !find("Selected region Mix")->isVisible() || readback()!=layoutOnly) return false;
+    auto* selectedMix=dynamic_cast<juce::Slider*>(find("Selected region Mix"));
+    if (!selectedMix) return false;
+    selectedMix->setValue(43.2,juce::sendNotificationSync);
+    if (std::abs(readback().regions[8].mix-.432f)>1.e-6f) return false;
+    if (!press("Collapse saturation panels",false) || !strip(8)->isVisible() ||
+        strip(3)->isVisible()!=layoutOnly.regions[3].enabled ||
+        !press("Fold inactive regions",false) || !strip(3)->isVisible()) return false;
+    if (!press("EQ page",true) || graph->isVisible() || find("Master Saturation Mix")->isVisible() ||
+        !press("Bypass Sat",true) || graph->isVisible() || !readback().neutral ||
+        !press("Bypass Sat",false) || !press("Saturation page",true) || !graph->isVisible()) return false;
+    for (const auto& theme : palettes)
+        if (theme.ink(Model::tape8)==theme.ink(Model::tape9) || theme.ink(Model::tape8)==theme.ink(Model::symmetric)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    graph->appearance(0,false);
+    Settings overlap;
+    overlap.regions[1]={1000,1,12,1,saturation::Model::tape8,routing::Placement::stereo,true};
+    overlap.regions[2]=overlap.regions[1];
+    overlap.regions[2].model=saturation::Model::tape9;
+    graph->update(overlap,2,48000.);
+    const auto white=juce::Colours::white;
+    auto colour=graph->tint(1000,white);
+    if (colour.getBlue()<=colour.getRed()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    overlap.regions[2].mix=0;
+    graph->update(overlap,2,48000.);
+    colour=graph->tint(1000,white);
+    if (colour.getRed()<=colour.getBlue()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    std::cout << "7D.2 nine strips, direct controls, EQ bypass persistence and spectral overlap tint passed\n";
+    std::cout << "Phase 7D eight slots, global isolation, node drag, Q, enable and 27 extraction projections passed\n";
+#endif
+    for (auto shape : {juce::Point{800,574},juce::Point{1500,1034}})
+    {
+        editor->setSize(shape.x,shape.y);
+#if WFAW_SATURATION_CANDIDATES
+        for (unsigned i=0;i<9;++i)
+        {
+            auto* pane=strip(i);
+            for (auto* item : pane->getChildren())
+                if (item->isVisible() && (item->getBounds().isEmpty() || !pane->getLocalBounds().contains(item->getBounds()))) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+            for (unsigned j=0;j<i;++j) if (pane->getBounds().intersects(strip(j)->getBounds())) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        }
+#endif
+        for (auto name : {
+#if WFAW_SATURATION_CANDIDATES
+                          "Saturation regions","Global","Region 1","Region 8","Collapse saturation panels","Master Saturation Mix",
+                          "Region Tape 8","Region Tanh","Pre","Post","Bypass EQ","Bypass Sat"
+#else
+                          "Diagnostic presets","Requested oversampling quality",
+                          "Copy selected stage setting to all enabled stages, including Global",
+                          "Frequency","Q","Drive","Mix"
+#endif
+                          })
+        {
+            bool found{};
+            for (auto* child : editor->getChildren())
+                if (child->getName() == name && child->isVisible())
+                    found = !child->getBounds().isEmpty() && editor->getLocalBounds().contains(child->getBounds());
+            if (!found) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        }
+    }
+    return true;
+}
+
+#if WFAW_SATURATION_CANDIDATES
+template<class T>
+bool creativeMix()
+{
+    using namespace wfaw;
+    using Bank=saturation::Bank<T>;
+    using Frame=typename Bank::Frame;
+    constexpr double fs=48000.;
+    auto wet=std::make_unique<Bank>();
+    auto blend=std::make_unique<Bank>();
+    Settings s;
+    s.level=2;
+    s.regions[0]={100,2,12,1,Model::symmetric,routing::Placement::stereo,true};
+    s.regions[1]={220,1,18,.7f,Model::tape8,routing::Placement::left,true};
+    s.regions[2]={1100,2,18,.8f,Model::tape9,routing::Placement::mid,true};
+    const auto signal=[](int n)->Frame
+    {
+        if (n<0) return {};
+        return {T(.39*std::sin(n*.036)),T(.27*std::cos(n*.147))};
+    };
+    wet->prepare(fs,s);
+    s.masterMix=375;
+    blend->prepare(fs,s);
+    double peak{};
+    for (int n=0;n<8192;++n)
+    {
+        const auto dry=signal(n-int(latency));
+        const auto full=wet->tick(signal(n),2,true);
+        const auto part=blend->tick(signal(n),2,true);
+        for (int ch=0;ch<2;++ch)
+        {
+            peak=std::max(peak,std::abs(double(full[ch])-dry[ch]));
+            if (std::abs(std::lerp(double(dry[ch]),double(full[ch]),.375)-part[ch])>2.e-6) return false;
+        }
+    }
+    if (peak<.01) return false;
+    s.compensation=true;
+    s.masterMix=0;
+    blend->restoreGain(9.);
+    blend->prepare(fs,s);
+    blend->requestMatch();
+    for (int n=0;n<4096;++n)
+        if (blend->tick(signal(n),2,true)!=signal(n-int(latency))) return false;
+    if (blend->held()!=9.) return false;
+
+    s.level=0;
+    s.regions[1].enabled=s.regions[2].enabled=false;
+    const auto drive=std::pow(10.,.6);
+    const auto out=std::tanh(.4*drive)/drive;
+    for (unsigned mix : {0u,1u,9u,10u,250u,500u,1000u})
+    {
+        s.masterMix=mix;
+        blend->restoreGain(6.);
+        blend->prepare(fs,s);
+        const auto expected=std::lerp(.4,out,s.wet())*std::pow(10.,6.*s.wet()/20.);
+        Frame result{};
+        for (int n=0;n<4096;++n) result=blend->tick({T(.4),0},1,true);
+        if (std::abs(result[0]-expected)>2.e-6 || blend->held()!=6.) return false;
+        blend->requestMatch();
+        for (int n=0;n<103000;++n) blend->tick({T(n%48<24?.4:-.4),0},1,true);
+        if (mix<10)
+        {
+            if (blend->held()!=6.) return false;
+        }
+        else
+        {
+            const double applied=20.*std::log10(.4/std::lerp(.4,out,s.wet()));
+            if (std::abs(s.appliedDb(blend->held())-applied)>2.e-4 ||
+                blend->matchStatus()!=saturation::MatchStatus::matched) return false;
+        }
+    }
+    const double held=blend->held();
+    s.masterMix=0;
+    blend->select(s);
+    for (int n=0;n<1100;++n) blend->tick({T(.4),0},1,true);
+    s.masterMix=1000;
+    blend->select(s);
+    double previous=.4;
+    for (int n=0;n<1100;++n)
+    {
+        const double value=blend->tick({T(.4),0},1,true)[0];
+        if (!std::isfinite(value) || std::abs(value-previous)>.002 || held!=blend->held()) return false;
+        previous=value;
+    }
+    return std::abs(previous-.4)<2.e-5;
+}
+
+bool mixRecall()
+{
+    for (unsigned mix : {0u,1u,9u,250u,876u,999u,1000u})
+        for (bool eqOff : {false,true})
+        {
+            Preferences p;
+            p.eqBypass=eqOff;
+            p.settings.masterMix=mix;
+            p.settings.neutral=true;
+            p.settings.compensation=true;
+            p.held=-8.f;
+            const auto bytes=encode(p);
+            if (bytes[4]!=(mix==1000 ? (eqOff ? 3 : 2) : 4)) return false;
+            const auto r=decode(bytes);
+            if (!r || r->settings!=p.settings || r->held!=p.held || r->eqBypass!=eqOff) return false;
+        }
+    auto invalid=encode(Preferences{});
+    invalid[4]=4; invalid[7]=255;
+    if (decode(invalid)) return false;
+    std::unique_ptr<juce::AudioProcessor> one(createPluginFilter()),two(createPluginFilter());
+    Preferences p;
+    p.settings.masterMix=467;
+    p.settings.compensation=p.eqBypass=true;
+    p.held=7.5f;
+    if (!configure(*one,p)) return false;
+    juce::MemoryBlock state;
+    one->getStateInformation(state);
+    const auto json=clipboard::decodeText(clipboard::encodeText(state));
+    if (!json || *json!=state) return false;
+    two->setStateInformation(state.getData(),int(state.getSize()));
+    juce::MemoryBlock copy;
+    two->getStateInformation(copy);
+    if (copy.getSize()!=phase8Bytes+trailerSize) return false;
+    const auto restored=decode({static_cast<const std::uint8_t*>(copy.getData())+phase8Bytes,trailerSize});
+    return restored && restored->settings==p.settings && restored->eqBypass && restored->held==p.held;
+}
+
+template<class T>
+bool sectionBoundaries()
+{
+    using namespace wfaw;
+    auto path=std::make_unique<RenderPath<T>>();
+    analysis::TapRing<> eq,sat;
+    for (bool eqOff : {false,true})
+        for (bool satOff : {false,true})
+        {
+            eq.configure(48000.,2);
+            sat.configure(48000.,2);
+            eq.setCapture(true);
+            sat.setCapture(true);
+            Control c;
+            c.preferences.eqBypass=eqOff;
+            c.preferences.settings.neutral=satOff;
+            auto& b=c.preferences.settings.regions[0];
+            b.enabled=true;
+            b.model=saturation::Model::symmetric;
+            b.driveDb=12;
+            const auto saved=decode(encode(c.preferences));
+            if (!saved || saved->eqBypass!=eqOff || saved->settings!=c.preferences.settings) return false;
+            path->prepare(48000.,c);
+            path->meters.begin(eq,sat,2,false);
+            const auto drive=double(T(std::pow(10.,.6)));
+            const auto boundary=eqOff ? .4 : .15;
+            const auto result=satOff ? boundary : std::tanh(boundary*drive)/drive;
+            watching=true;
+            std::array<T,2> audio{};
+            for (int n=0;n<4099;++n)
+                audio=path->process({.4,-.4},{.3,-.3},2,.5,.75,1.);
+            path->meters.flush();
+            watching=false;
+            std::array<analysis::TapFrame,7> a{},z{};
+            for (int n=0;n<4099;)
+            {
+                const auto k=eq.pop(a);
+                if (!k || sat.pop(z)!=k) return false;
+                for (std::size_t j=0;j<k;++j,++n)
+                {
+                    if (a[j].postL!=z[j].preL || a[j].postR!=z[j].preR || a[j].preL!=.4f
+                        || std::abs(z[j].preL-boundary)>1.e-6 || z[j].sample!=unsigned(n)) return false;
+                    if (n>4000 && (std::abs(z[j].postL-result)>2.e-6 || std::abs(z[j].postR+result)>2.e-6)) return false;
+                }
+            }
+            if (std::abs(audio[0]-.75*result)>2.e-6) return false;
+            path->meters.begin(eq,sat,2,true);
+            path->process({.4,-.4},{.3,-.3},2,.5,.75,1.);
+            path->meters.flush();
+            if (eq.pop(a) || sat.pop(z)) return false;
+        }
+    return true;
+}
+#endif
+
+template<class T>
+bool benchmark()
+{
+    std::unique_ptr<juce::AudioProcessor> instance(createPluginFilter());
+    auto& plugin = *instance;
+    plugin.setNonRealtime(true);
+    plugin.setProcessingPrecision(std::is_same_v<T, double>
+        ? juce::AudioProcessor::doublePrecision : juce::AudioProcessor::singlePrecision);
+    juce::MidiBuffer midi;
+    // Keep an actual EQ and dynamic path running alongside each saturation count.
+    for (auto* p : plugin.getParameters())
+    {
+        const auto* id = dynamic_cast<const juce::AudioProcessorParameterWithID*>(p);
+        if (!id) continue;
+        if (id->paramID == "band.01.dynamicEnabled") p->setValueNotifyingHost(1.f);
+        if (id->paramID == "band.01.gainDb") p->setValueNotifyingHost(.59f);
+        if (id->paramID == "band.01.dynamicRangeDb") p->setValueNotifyingHost(.4f);
+    }
+
+    for (unsigned count : {0, 1, 3, 5, 9})
+        for (unsigned quality = 0; quality < 6; ++quality)
+            for (int frames : {32, 128, 512})
+            {
+                Preferences prefs;
+                prefs.settings.level = quality;
+                for (unsigned i = 0; i < count; ++i)
+                    prefs.settings.regions[i] = {220.f + 340.f * i, 2, 15, .55f,
+                        i % 3 == 0 ? wfaw::saturation::Model::tape9 : i % 3 == 1
+                            ? wfaw::saturation::Model::tape8 : wfaw::saturation::Model::biased,
+                        wfaw::routing::Placement::stereo, true};
+                if (!configure(plugin, prefs)) return false;
+                plugin.setRateAndBufferSizeDetails(48000., frames);
+                plugin.prepareToPlay(48000., frames);
+                juce::AudioBuffer<T> audio(2, frames);
+                std::array<double, 40> timing{};
+                using Microseconds = std::chrono::duration<double, std::micro>;
+                unsigned time{};
+                for (unsigned block = 0; block < 16 + timing.size(); ++block)
+                {
+                    for (int i = 0; i < frames; ++i)
+                    {
+                        audio.setSample(0, i, T(.36 * std::sin((time + i) * .071)));
+                        audio.setSample(1, i, T(.34 * std::cos((time + i) * .21)));
+                    }
+                    watching = true;
+                    const auto begin = std::chrono::steady_clock::now();
+                    plugin.processBlock(audio, midi);
+                    const auto elapsed = Microseconds(std::chrono::steady_clock::now() - begin).count();
+                    watching = false;
+                    if (block >= 16) timing[block - 16] = elapsed;
+                    time += frames;
+                }
+                plugin.releaseResources();
+                double total{};
+                unsigned misses{};
+                for (double value : timing) { total += value; misses += value > 1e6 * frames / 48000.; }
+                std::ranges::sort(timing);
+                std::cout << sizeof(T) * 8 << ',' << count << ',' << (1u << quality) << ',' << frames << ','
+                          << total / timing.size() << ',' << timing[37] << ',' << timing.back() << ','
+                          << misses << ',' << sizeof(RenderPath<T>) << '\n';
+            }
+    return allocations == 0;
+}
+}
+
+int main(int argc, char**)
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    if (argc == 2)
+    {
+        std::cout << "bits,branches,factor,frames,mean_us,p95_us,max_us,deadline_misses,state_bytes\n";
+        return benchmark<float>() && benchmark<double>() ? 0 : 1;
+    }
+    for (unsigned level = 0; level < 6; ++level)
+        for (int channels : {1, 2})
+            if (!verify<float>(level, channels) || !verify<double>(level, channels))
+            {
+                std::cerr << "Processor check failed at level " << level << ", channels " << channels << '\n';
+                return 1;
+            }
+    if (!qualityAndCapture())
+    {
+        std::cerr << "Held saturation matching or pending-quality boundary failed\n";
+        return 2;
+    }
+#if WFAW_SATURATION_CANDIDATES
+    if (!creativeMix<float>() || !creativeMix<double>()) { std::cerr<<"Master blend or proportional Match failed\n"; return 2; }
+    if (!mixRecall()) { std::cerr<<"Master Mix recall failed\n"; return 2; }
+    std::cout<<"7D.2 Master Mix, held correction, quiet-end guard, ramp continuity, blend Match and recall passed\n";
+    if (!sectionBoundaries<float>() || !sectionBoundaries<double>()) { std::cerr<<"Section validation failed\n"; return 2; }
+    std::cout<<"7D.2 paired analyzer boundaries and four independent bypass combinations passed in both precisions\n";
+#endif
+    const bool editorPassed=diagnosticPresets();
+    if (!editorPassed)
+    {
+        std::cerr << "Native diagnostic presets, resizing or bulk edit failed\n";
+    }
+    if (!clipboardAndLegacy() || !captureReasons())
+    {
+        std::cerr << "Clipboard, legacy recall or Match status failed\n";
+        return 2;
+    }
+    if (const auto screenshot = juce::SystemStats::getEnvironmentVariable("WFAW_SATURATION_SCREENSHOT", {}); screenshot.isNotEmpty())
+    {
+        std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+        Preferences settings;
+        settings.settings.level = 4;
+        settings.settings.regions[0].enabled = true;
+        settings.settings.regions[0].model = wfaw::saturation::Model::tape9;
+#if WFAW_SATURATION_CANDIDATES
+        settings.settings.level=2;
+        settings.settings.regions[1]={3390.f,1.3f,18.f,.75f,wfaw::saturation::Model::tape9,wfaw::routing::Placement::mid,true};
+        settings.settings.regions[2]={140.f,1.6f,12.f,1.f,wfaw::saturation::Model::tape8,wfaw::routing::Placement::stereo,true};
+        settings.settings.regions[5]={780.f,2.f,6.f,.5f,wfaw::saturation::Model::symmetric,wfaw::routing::Placement::side,true};
+#endif
+        if (!configure(*plugin, settings)) return 3;
+        plugin->prepareToPlay(48000., 127);
+        std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
+#if WFAW_SATURATION_CANDIDATES
+        // Actual tap and FFT on a deterministic, harmonically rich synthetic signal.
+        RegionGraph* graph{};
+        for (auto* child : editor->getChildren())
+            if (auto* view=dynamic_cast<RegionGraph*>(child)) graph=view;
+        if (!graph) return 3;
+        for (auto* child : editor->getChildren())
+            if (auto* button=dynamic_cast<juce::ToggleButton*>(child); button && button->getName()=="Post")
+            {
+                button->setToggleState(true,juce::dontSendNotification);
+                if (button->onClick) button->onClick();
+            }
+        juce::AudioBuffer<float> data(2,127);
+        juce::MidiBuffer midi;
+        std::uint32_t rng=123;
+        double low=0;
+        for (int block=0;block<146;++block)
+        {
+            for (int i=0;i<127;++i)
+            {
+                const auto time=(block*127+i)/48000.;
+                rng=rng*1664525u+1013904223u;
+                low+=.145*(double(rng)/2147483648.-1.-low);
+                double signal=.155*low;
+                for (double hz : {110.,164.81,220.,277.18,329.63})
+                    for (int h=1;h<=38;++h)
+                        signal+=.058*std::sin(2.*std::numbers::pi*time*hz*h+.71*h*h)/std::pow(h,.91);
+                data.setSample(0,i,float(signal));
+                data.setSample(1,i,float(.87*signal+.06*low));
+            }
+            plugin->processBlock(data,midi);
+        }
+        for (int n=0;n<150 && !graph->pull();++n) juce::Thread::sleep(4);
+        if (!graph->pull()) { std::cerr<<"No live saturation spectrum\n"; return 3; }
+#endif
+        const auto image = editor->createComponentSnapshot(editor->getLocalBounds());
+        juce::FileOutputStream stream{juce::File(screenshot)};
+        if (!stream.openedOk() || !juce::PNGImageFormat{}.writeImageToStream(image, stream)) return 3;
+#if WFAW_SATURATION_CANDIDATES
+        const auto capturePage=[&](const char* name,const char* suffix)
+        {
+            for (auto* c : editor->getChildren())
+                if (auto* b=dynamic_cast<juce::TextButton*>(c); b && b->getName()==name && b->onClick)
+                {
+                    b->onClick();
+                    const auto page=editor->createComponentSnapshot(editor->getLocalBounds());
+                    juce::FileOutputStream dest{juce::File(screenshot+suffix)};
+                    return dest.openedOk() && juce::PNGImageFormat{}.writeImageToStream(page,dest);
+                }
+            return false;
+        };
+        if (!capturePage("Fold inactive regions",".folded.png")
+            || !capturePage("Collapse saturation panels",".collapsed.png")
+            || !capturePage("Collapse saturation panels",".restored.png")
+            || !capturePage("Fold inactive regions",".all-restored.png")) return 3;
+        if (!capturePage("EQ page",".eq.png") || graph->isVisible()) return 3;
+        if (!capturePage("Saturation page",".return.png") || !graph->isVisible()) return 3;
+        if (!capturePage("Bypass EQ",".eq-bypassed.png") || !capturePage("Bypass EQ",".eq-enabled.png")
+            || !capturePage("Bypass Sat",".sat-bypassed.png") || !capturePage("Bypass Sat",".sat-enabled.png")
+            || !capturePage("Full Drive",".full-drive.png")
+            || !capturePage("Focused Drive",".focused-drive.png")) return 3;
+        editor->setSize(800,574);
+        if (!capturePage("Advanced",".advanced.png")) return 3;
+#endif
+    }
+    if (!editorPassed) return 2;
+    if (allocations != 0) return 4;
+    std::cout << "24 linked diagnostic recall/rate/precision cases passed, held Match and pending quality verified\n";
+    std::cout << "Complete settings JSON round trip, rejection, repeated paste, undo/redo, legacy state and Match causes passed\n";
+}

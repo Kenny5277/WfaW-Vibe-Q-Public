@@ -1,0 +1,23 @@
+/build/
+/Development Packages/
+/Research Packages/
+/Release Builds/
+/out/
+/.deps/
+/.codex/config.toml
+CMakeUserPresets.json
+/.vs/
+/.idea/
+*.user
+*.suo
+__pycache__/
+*.py[cod]
+*.vst3
+*.dll
+*.exe
+*.pdb
+.env
+.env.*
+*.pfx
+*.pem
+*.key

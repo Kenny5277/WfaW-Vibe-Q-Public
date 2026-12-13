@@ -1,0 +1,204 @@
+name: Phase 7D.3 visual integration Windows qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      free_storage_confirmed:
+        description: Confirm this run and its artifacts fit the free allowances with no paid usage
+        type: boolean
+        default: false
+      reference_review:
+        description: Include rebuilt references and native comparison hosts for local calibration
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'Kenny5277/WfaW-Vibe-Q-Public' &&
+      github.event.repository.visibility == 'public' && inputs.free_storage_confirmed &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor == 'Kenny5277' && github.triggering_actor == 'Kenny5277'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      JUCE_REVISION: 654bdbc7a9db0dae90849b44abe91f339e9f0768
+      BUILD_DIR: build/windows-x64
+      VST3_DIR: build/windows-x64/WfaWVibeQ_artefacts/Release/VST3
+      SATURATION_DIR: build/windows-x64/WfaWSaturationDiagnostic_artefacts/Release/VST3
+      PRODUCT: WfaW Vibe Q Saturation Candidates
+    steps:
+      - name: Check out authorized source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record environment and protected source
+        run: |
+          New-Item -ItemType Directory out/logs | Out-Null
+          @("Commit $env:GITHUB_SHA", "JUCE $env:JUCE_REVISION", "Runner $env:ImageOS $env:ImageVersion",
+            (Get-CimInstance Win32_Processor).Name, (cmake --version), (ctest --version), (git --version)) |
+            Set-Content out/logs/environment.txt
+          & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -products '*' -format json |
+            Set-Content out/logs/visual-studio.json
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -or $revision -cne $env:GITHUB_SHA) { throw 'Unexpected source revision' }
+          ./ci/resolve-tape-reference.ps1 -Version '7D.2' -Log out/logs/baselines.txt
+          ./ci/resolve-tape-reference.ps1 -Version '5E' -Log out/logs/baselines.txt
+
+      - name: Obtain JUCE
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: juce-framework/JUCE
+          ref: ${{ env.JUCE_REVISION }}
+          path: .deps/JUCE
+          persist-credentials: false
+
+      - name: Build three protected VST3 fixtures from frozen source
+        run: |
+          foreach ($version in @('6', '7B.2B', '02A')) {
+            ./ci/resolve-tape-reference.ps1 -Version $version -Log out/logs/baselines.txt
+          }
+
+      - name: Configure production and Phase 7D.3 Release
+        run: |
+          cmake --preset windows-x64 -B build/c3a-production -DBUILD_TESTING=OFF 2>&1 |
+            Tee-Object out/logs/configure-production.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --preset windows-x64 -DWFAW_SATURATION_CANDIDATES=ON -DWFAW_SATURATION_DIAGNOSTIC=OFF -DWFAW_LIFECYCLE_TELEMETRY=OFF -DWFAW_OVERSAMPLING_DIAGNOSTIC=ON -DWFAW_DRAG_DIAGNOSTICS=ON "-DWFAW_PHASE5E_CORE=$env:WFAW_PHASE5E_CORE" "-DWFAW_PHASE6_VST3=$env:WFAW_PHASE6_VST3" "-DWFAW_LIFECYCLE_BASELINE_VST3=$env:WFAW_PHASE7B2B_VST3" "-DWFAW_DIAGNOSTIC_BUILD_ID=$($env:GITHUB_SHA.Substring(0,7))" 2>&1 |
+            Tee-Object out/logs/configure-phase7c.txt
+          exit $LASTEXITCODE
+
+      - name: Verify the test inventory and compile Release
+        run: |
+          $inventory = ctest --preset windows-x64 --show-only=json-v1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $inventory | Set-Content out/logs/inventory.json
+          $tests = @(($inventory | ConvertFrom-Json).tests.name)
+          if ($tests.Count -ne 55) { throw "Expected 55 CTests including Phase 7C, found $($tests.Count)" }
+          foreach ($test in @('phase7c_saturation', 'phase7a_diagnostic', 'phase7b_vst3', 'lifecycle_vst3', 'phase5f_audio_equivalence')) {
+            if ($test -notin $tests) { throw "Missing required test $test" }
+          }
+          cmake --build --preset windows-x64 --target phase7a_diagnostic --parallel 3 2>&1 | Tee-Object out/logs/editor-build.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:WFAW_SATURATION_SCREENSHOT="$env:GITHUB_WORKSPACE/out/logs/preview.png"
+          & "$env:BUILD_DIR/Release/phase7a_diagnostic.exe" 2>&1 | Tee-Object out/logs/section-tests.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Compile full regression suite
+        run: |
+          cmake --build --preset windows-x64 --parallel 3 2>&1 | Tee-Object out/logs/build.txt
+          exit $LASTEXITCODE
+
+      - name: Verify and retain generated VST3 identities
+        run: |
+          $candidate = Join-Path $env:SATURATION_DIR "$env:PRODUCT.vst3/Contents/Resources/moduleinfo.json"
+          $production = Join-Path $env:VST3_DIR 'WfaW Vibe Q.vst3/Contents/Resources/moduleinfo.json'
+          Copy-Item -LiteralPath $candidate -Destination out/logs/candidate-moduleinfo.json
+          Copy-Item -LiteralPath $production -Destination out/logs/production-moduleinfo.json
+          foreach ($identity in @(@{ Manifest = $candidate; Name = $env:PRODUCT; Suffix = '5766617757767163' },
+                                   @{ Manifest = $production; Name = 'WfaW Vibe Q'; Suffix = '5766617757767165' })) {
+            $manifest = Get-Content -LiteralPath $identity.Manifest -Raw | ConvertFrom-Json
+            $expected = @("ABCDEF019182FAEB$($identity.Suffix)", "ABCDEF011234ABCD$($identity.Suffix)")
+            if ($manifest.Name -cne $identity.Name -or $manifest.Classes.Count -ne 2 -or
+                (Compare-Object $expected @($manifest.Classes.CID) -CaseSensitive)) {
+              throw "Unexpected Windows VST3 identity for $($identity.Name)"
+            }
+            "$($identity.Name): $($manifest.Classes.CID -join ', ')" >> out/logs/identity.txt
+          }
+          $projects = @(Get-ChildItem -LiteralPath $env:BUILD_DIR -Filter 'WfaWSaturationDiagnostic*.vcxproj' -File -Recurse)
+          $bundleId = 'audio.worldfromawindow.vibeq.saturationcandidates'
+          $definition = Select-String -LiteralPath $projects.FullName -SimpleMatch "JucePlugin_CFBundleIdentifier=$bundleId"
+          $code = Select-String -LiteralPath $projects.FullName -SimpleMatch 'JucePlugin_PluginCode=0x57767163'
+          if (!$definition -or !$code) { throw 'Candidate project lacks the generated bundle ID or plugin code' }
+          "Generated bundle ID: $bundleId; plugin code: Wvqc (0x57767163)" >> out/logs/identity.txt
+          Copy-Item -LiteralPath "$env:BUILD_DIR/generated/phase7c/BuildInfo.h" -Destination out/logs/phase7d3-build-info.h
+
+      - name: Run functional CTests
+        env:
+          WFAW_SATURATION_SCREENSHOT: ${{ github.workspace }}/out/logs/phase7d3-editor.png
+          WFAW_EXPECTED_PHASE: '7B.2B'
+        run: |
+          $env:WFAW_EXPECTED_REVISION = $env:GITHUB_SHA.Substring(0,7)
+          ctest --preset windows-x64 --output-junit "$env:GITHUB_WORKSPACE/out/logs/ctest.xml" 2>&1 |
+            Tee-Object out/logs/ctest.txt
+          exit $LASTEXITCODE
+
+      - name: Compare Engineering 02A and verify protected state transfer
+        run: |
+          $bundle = Join-Path $env:SATURATION_DIR "$env:PRODUCT.vst3"
+          & "$env:BUILD_DIR/Release/lifecycle_vst3.exe" $env:WFAW_ENGINEERING02A_VST3 $bundle 2>&1 |
+            Tee-Object out/logs/lifecycle-vs-02a.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($reference in @(@{ Path = $env:WFAW_PHASE7B2B_VST3; Stem = '7b2b' },
+                                   @{ Path = $env:WFAW_ENGINEERING02A_VST3; Stem = '02a' })) {
+            & "$env:BUILD_DIR/Release/phase6_vst3.exe" --tape-transfer $reference.Path $bundle 2>&1 |
+              Tee-Object "out/logs/transfer-$($reference.Stem).txt"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Validate production and Phase 7D.3 at strictness 5
+        run: |
+          ./ci/validate-vst3.ps1 -BundleDirectory $env:VST3_DIR -LogDirectory out/logs/production
+          ./ci/validate-vst3.ps1 -BundleDirectory $env:SATURATION_DIR -LogDirectory out/logs/phase7c -ProductName $env:PRODUCT -ExpectedLatency 138 -NativeLatencyEvidence "$env:BUILD_DIR/Testing/Temporary/LastTest.log"
+
+      - name: Seal diagnostic package
+        id: package
+        env:
+          REFERENCE_REVIEW: ${{ inputs.reference_review }}
+        run: |
+          $info=Get-Content out/logs/phase7d3-build-info.h -Raw
+          if (!$info.Contains('"7D.3"') -or !$info.Contains($env:GITHUB_SHA.Substring(0,7))) { throw 'Build metadata' }
+          Get-Content out/logs/phase7d3-build-info.h
+          if (!(Test-Path out/logs/phase7d3-editor.png)) { throw 'Missing graph capture' }
+          ./ci/package-qualification.ps1 -IncludeReferences:($env:REFERENCE_REVIEW -eq 'true')
+
+      - name: Bound qualification evidence
+        if: always()
+        id: evidence
+        run: |
+          $files = @(Get-ChildItem -Path out/logs, build/windows-x64/Testing/Temporary -Recurse -File -ErrorAction SilentlyContinue)
+          if (($files | Measure-Object -Property Length -Sum).Sum -gt 32MB) { throw 'Evidence exceeds 32 MiB' }
+          "ready=true" >> $env:GITHUB_OUTPUT
+
+      - name: Retain raw functional evidence
+        if: always() && steps.evidence.outputs.ready == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: phase7d3-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/logs/
+            build/windows-x64/Testing/Temporary/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Offer the qualified diagnostic and its source directions
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ${{ steps.package.outputs.release }}
+          path: out/distribution/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Offer rebuilt references and comparison hosts
+        if: inputs.reference_review
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: phase7d3-reference-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/reference-review/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

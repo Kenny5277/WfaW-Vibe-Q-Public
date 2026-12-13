@@ -1,0 +1,66 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [ValidateSet('5E','6','7B.2B','02A','7D.2')] [string] $Version,
+    [Parameter(Mandatory)] [string] $Log
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)
+$ref = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'protected-references.json') -Raw |
+    ConvertFrom-Json -AsHashtable)[$Version]
+$source = if ($Version -eq '7D.2') { $root } else { Join-Path $PSScriptRoot "references/$Version" }
+$files = if ($Version -eq '7D.2') {
+    Get-ChildItem -LiteralPath (Join-Path $source 'src/core') -File -Recurse -Force
+    Get-Item -LiteralPath ($ref.files.Keys | Where-Object { $_ -like 'src/plugin/*' } |
+        ForEach-Object { Join-Path $source $_ })
+} else {
+    Get-ChildItem -LiteralPath $source -File -Recurse -Force
+}
+$paths = @($files | ForEach-Object { [IO.Path]::GetRelativePath($source, $_.FullName).Replace('\','/') })
+if (!$paths.Count -or (Compare-Object @($ref.files.Keys) $paths -CaseSensitive)) {
+    throw "Reference $Version file inventory mismatch"
+}
+foreach ($path in $paths) {
+    $digest = (Get-FileHash -LiteralPath (Join-Path $source $path)).Hash.ToLowerInvariant()
+    if ($digest -cne $ref.files[$path]) { throw "Reference $Version SHA-256 mismatch for $path" }
+}
+"Phase $Version verified $($paths.Count) protected source files" >> $logPath
+if ($Version -eq '7D.2') { return }
+if ($Version -eq '5E') {
+    "WFAW_PHASE5E_CORE=$(Join-Path $source 'src/core')" >> $env:GITHUB_ENV
+    return
+}
+
+$juce = Join-Path $root '.deps/JUCE'
+$revision = git -C $juce rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $revision -ne '654bdbc7a9db0dae90849b44abe91f339e9f0768') {
+    throw 'Pinned JUCE checkout unavailable for reference rebuild'
+}
+$folder = Join-Path $env:RUNNER_TEMP "wfaw-reference-$Version"
+if (Test-Path -LiteralPath $folder) { throw "Reference build directory already exists for $Version" }
+Copy-Item -LiteralPath $source -Destination $folder -Recurse
+"Phase $Version rebuilding its frozen source with JUCE $revision" >> $logPath
+$target = if ($Version -eq '6') { 'WfaWVibeQ' } else { 'WfaWSaturationDiagnostic' }
+Push-Location $folder
+try {
+    $options = @('-DBUILD_TESTING=OFF', "-DWFAW_JUCE_DIR=$juce")
+    if ($Version -ne '6') { $options += '-DWFAW_SATURATION_DIAGNOSTIC=ON' }
+    if ($Version -eq '02A') { $options += '-DWFAW_LIFECYCLE_TELEMETRY=ON' }
+    cmake --preset windows-x64 @options 2>&1 | Tee-Object -Append $logPath
+    if ($LASTEXITCODE) { throw "Reference $Version configure failed" }
+    cmake --build --preset windows-x64 --parallel 2 --target "${target}_VST3" 2>&1 |
+        Tee-Object -Append $logPath
+    if ($LASTEXITCODE) { throw "Reference $Version build failed" }
+} finally { Pop-Location }
+
+$bundle = Join-Path $folder "build/windows-x64/${target}_artefacts/Release/VST3/$($ref.product).vst3"
+$module = Join-Path $bundle "Contents/x86_64-win/$($ref.product).vst3"
+$manifest = Join-Path $bundle 'Contents/Resources/moduleinfo.json'
+foreach ($file in @($module, $manifest)) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf) -or !(Get-Item -LiteralPath $file).Length) {
+        throw "Reference $Version bundle missing $file"
+    }
+}
+$moduleDigest = (Get-FileHash -LiteralPath $module).Hash.ToLowerInvariant()
+"Phase $Version rebuilt module SHA-256 $moduleDigest (original $($ref.originalModuleSha256))" >> $logPath
+"$($ref.variable)=$bundle" >> $env:GITHUB_ENV

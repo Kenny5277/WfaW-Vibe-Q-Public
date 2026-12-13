@@ -1,0 +1,265 @@
+#pragma once
+#include "Paint.h"
+#include "EqControls.h"
+
+namespace wfaw::saturation_diagnostic {
+
+using Model=saturation::Model;
+using Region=saturation::Region;
+using Mutation=std::function<void(Region&)>;
+
+class Quiet : public juce::TextButton
+{
+public:
+    using TextButton::TextButton;
+    juce::Colour accent{0xffffffff};
+    bool underline{}, dot{}, square{}, algorithm{}, flat{};
+    int caret{};
+    void paintButton(juce::Graphics& g,bool over,bool pressed) override
+    {
+        const auto rect=getLocalBounds().toFloat();
+        const bool active=getToggleState();
+        if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && !square && active))
+        {
+            g.setColour(algorithm && active ? accent.withAlpha(.14f) : juce::Colour(pressed ? 0xff404045 : 0xff252529));
+            g.fillRoundedRectangle(rect.reduced(1),5);
+        }
+        g.setColour(isEnabled() ? (active || over ? accent : juce::Colour(0xffacacb4)) : juce::Colour(0xff55555c));
+        if (dot || square)
+        {
+            const auto ink=active ? accent : algorithm ? accent.withAlpha(.47f) : juce::Colour(0xff626266);
+            g.setColour(ink);
+            const auto mark=rect.withSizeKeepingCentre(square ? 11.f : 7.f,square ? 11.f : 7.f);
+            if (square) g.fillRoundedRectangle(mark,1);
+            else g.fillEllipse(mark);
+            return;
+        }
+        if (caret)
+        {
+            auto centre=rect.getCentre();
+            juce::Path path;
+            if (std::abs(caret)==1)
+            {
+                path.startNewSubPath(centre.x-4,centre.y-2*float(caret));
+                path.lineTo(centre.x,centre.y+2*float(caret));
+                path.lineTo(centre.x+4,centre.y-2*float(caret));
+            }
+            else
+            {
+                const auto direction=float(caret)/2.f;
+                path.startNewSubPath(centre.x-2*direction,centre.y-4);
+                path.lineTo(centre.x+2*direction,centre.y);
+                path.lineTo(centre.x-2*direction,centre.y+4);
+            }
+            g.strokePath(path,juce::PathStrokeType(1.f));
+            return;
+        }
+        if (algorithm) g.setColour(active ? accent : accent.withAlpha(.59f));
+        if (flat && !dot) g.setColour(accent);
+        g.setFont(ui::sansFont(15.5f));
+        g.drawText(getButtonText(),getLocalBounds(),juce::Justification::centred,true);
+        if (active && underline)
+            g.fillRoundedRectangle(rect.getX()+5,rect.getBottom()-2,rect.getWidth()-10,2,1);
+    }
+    void colour(juce::Colour next)
+    {
+        if (accent!=next) { accent=next; repaint(); }
+    }
+};
+
+inline void models(juce::ComboBox& menu)
+{
+    const juce::StringArray labels{"Neutral","Tanh","Biased tanh","Loaded plate","Frequency tape",
+                                   "Dynamic tape","High-rate tape","Tape 8","Tape 9"};
+    for (auto id : {8,9,2,1,3,4,5,6,7})
+    {
+        if (id==1) menu.addSeparator();
+        if (id==3) menu.addSectionHeading("Historical");
+        menu.addItem(labels[id-1],id);
+    }
+    menu.setJustificationType(juce::Justification::centred);
+    for (auto id : {juce::ComboBox::backgroundColourId,juce::ComboBox::outlineColourId,
+                    juce::ComboBox::focusedOutlineColourId})
+        menu.setColour(id,juce::Colours::transparentBlack);
+}
+
+inline constexpr std::array musicalModels{Model::tape8,Model::tape9,Model::symmetric};
+inline constexpr std::array musicalNames{"Tape 8","Tape 9","Tanh"};
+
+class BarLook final : public juce::LookAndFeel_V4
+{
+    void drawLinearSlider(juce::Graphics& g,int x,int y,int width,int height,float position,
+                          float,float,juce::Slider::SliderStyle,juce::Slider& slider) override
+    {
+        const auto bar=juce::Rectangle<float>(float(x),float(y),float(width),float(height))
+                           .withSizeKeepingCentre(float(width),4.f);
+        g.setColour(juce::Colour(0xff363638));
+        g.fillRoundedRectangle(bar,2.f);
+        g.setColour(slider.findColour(juce::Slider::trackColourId));
+        g.fillRoundedRectangle(bar.withWidth(std::clamp(position-bar.getX(),0.f,bar.getWidth())),2.f);
+    }
+    int getSliderThumbRadius(juce::Slider&) override { return 0; }
+};
+
+class MixBar final : public juce::Slider
+{
+    BarLook look;
+public:
+    explicit MixBar(bool inlineValue=false)
+    {
+        setLookAndFeel(&look);
+        setSliderStyle(juce::Slider::LinearHorizontal);
+        setTextBoxStyle(inlineValue ? juce::Slider::TextBoxRight : juce::Slider::NoTextBox,true,43,20);
+        setColour(juce::Slider::textBoxOutlineColourId,juce::Colours::transparentBlack);
+        setColour(juce::Slider::textBoxBackgroundColourId,juce::Colours::transparentBlack);
+        textFromValueFunction=[](double value){return juce::String(juce::roundToInt(value))+"%";};
+    }
+    ~MixBar() override { setLookAndFeel(nullptr); }
+};
+
+class Strip final : public juce::Component
+{
+public:
+    Quiet enable,number,route;
+    std::array<Quiet,3> swatches;
+    ui::NumericField hz{ui::NumericField::Kind::frequency},drive,q{ui::NumericField::Kind::q};
+    MixBar mix;
+    juce::Label percent;
+    std::function<void(unsigned)> choose;
+    std::function<void(unsigned,Mutation)> edit;
+    std::function<void(bool)> gesture;
+    unsigned index{};
+    bool selected{},active{};
+    juce::Colour accent{0xffffffff};
+
+    Strip()
+    {
+        for (auto* c : std::initializer_list<juce::Component*>{&enable,&number,&route,&hz,&drive,&q,&mix,&percent})
+            addAndMakeVisible(*c);
+        enable.dot=true;
+        enable.setTooltip("Enable or disable processor");
+        enable.onClick=[this]
+        {
+            const auto slot=index;
+            const bool turningOn=!active;
+            edit(slot,[](Region& r){r.enabled=!r.enabled;});
+            if (turningOn) choose(slot);
+        };
+        number.onClick=[this]{choose(index);};
+        route.setTooltip("Stereo / Left / Right / Mid / Side");
+        route.onClick=[this]
+        {
+            choose(index);
+            edit(index,[](Region& r){r.placement=routing::Placement((unsigned(r.placement)+1)%5);});
+        };
+        for (unsigned i=0;i<swatches.size();++i)
+        {
+            auto& button=swatches[i];
+            button.algorithm=true;
+            button.setButtonText(musicalNames[i]);
+            button.setTooltip(musicalNames[i]);
+            button.onClick=[this,i]
+            {
+                choose(index);
+                edit(index,[i](Region& r){r.model=musicalModels[i];});
+            };
+            addAndMakeVisible(button);
+        }
+        drive.allowSaturationDrive();
+        const auto bind=[this](ui::NumericField& field,float Region::*member,double lo,double hi,double home)
+        {
+            field.useInspectorStyle();
+            field.onSelect=[this]{choose(index);};
+            field.onBegin=[this]{gesture(true);};
+            field.onEnd=field.onCancelDrag=[this]{gesture(false);};
+            field.readDefault=[home]{return home;};
+            field.onValue=[this,member,lo,hi](double value,bool)
+            {
+                edit(index,[=](Region& r){r.*member=float(std::clamp(value,lo,hi));});
+            };
+            field.makeTextCommit=[this,member,lo,hi]() -> std::function<void(double)>
+            {
+                const auto slot=index;
+                return [this,slot,member,lo,hi](double value)
+                {
+                    edit(slot,[=](Region& r){r.*member=float(std::clamp(value,lo,hi));});
+                };
+            };
+        };
+        bind(hz,&Region::frequency,20,20000,100);
+        bind(drive,&Region::driveDb,-36,30,12);
+        bind(q,&Region::q,.25,16,2);
+        hz.setName("Frequency"); drive.setName("Drive"); q.setName("Q"); mix.setName("Mix");
+        mix.setRange(0,100,.1);
+        mix.onDragStart=[this]{choose(index); gesture(true);};
+        mix.onDragEnd=[this]{gesture(false);};
+        mix.onValueChange=[this]{edit(index,[this](Region& r){r.mix=float(mix.getValue()*.01);});};
+        percent.setJustificationType(juce::Justification::centred);
+        percent.setFont(juce::Font(ui::sansFont(15.f)));
+        percent.setInterceptsMouseClicks(false,false);
+    }
+
+    void update(unsigned slot,const Region& r,const Palette& palette,bool focus)
+    {
+        const auto ink=palette.ink(r.model);
+        if (index!=slot) { index=slot; resized(); }
+        if (accent!=ink || active!=r.enabled || selected!=focus)
+        {
+            accent=ink; active=r.enabled; selected=focus;
+            repaint();
+        }
+        const auto label=r.enabled ? ink : juce::Colour(0xff77777c);
+        enable.colour(ink);
+        number.colour(label);
+        route.colour(label);
+        number.flat=route.flat=true;
+        for (auto* field : {&hz,&drive,&q}) field->setAccent(label);
+        mix.setColour(juce::Slider::trackColourId,label);
+        percent.setColour(juce::Label::textColourId,label);
+        for (unsigned i=0;i<swatches.size();++i)
+        {
+            swatches[i].square=slot!=0;
+            swatches[i].colour(r.enabled ? palette.ink(musicalModels[i]) : juce::Colour(0xff67676a));
+            swatches[i].setToggleState(r.model==musicalModels[i],juce::dontSendNotification);
+        }
+        enable.setToggleState(r.enabled,juce::dontSendNotification);
+        number.setButtonText(slot ? juce::String(slot).paddedLeft('0',2) : "Global");
+        number.setToggleState(focus,juce::dontSendNotification);
+        constexpr const char* labels[]{"ST","L","R","M","S"};
+        route.setButtonText(labels[unsigned(r.placement)]);
+        hz.setValue(r.frequency); drive.setValue(r.driveDb); q.setValue(r.q);
+        drive.setEnabled(!saturation::airwindows(r.model) || r.tapeOptions.mapping<tape::Mapping::anchorA);
+        if (!mix.isMouseButtonDown()) mix.setValue(100.*r.mix,juce::dontSendNotification);
+        percent.setText(mix.getTextFromValue(mix.getValue()),juce::dontSendNotification);
+    }
+
+    void resized() override
+    {
+        auto body=getLocalBounds().reduced(3,2);
+        auto head=body.removeFromTop(21);
+        const auto label=(index ? head.withTrimmedRight(16) : head).withSizeKeepingCentre(index ? 39 : 74,21);
+        enable.setBounds(label.withWidth(19));
+        number.setBounds(label.withTrimmedLeft(19));
+        route.setVisible(index!=0);
+        route.setBounds(head.removeFromRight(18));
+        auto modelRow=body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 146),21);
+        for (int i=0;i<3;++i) swatches[std::size_t(i)].setBounds(modelRow.removeFromLeft(modelRow.getWidth()/(3-i)));
+        hz.setVisible(index!=0); q.setVisible(index!=0);
+        hz.setBounds(body.removeFromTop(19));
+        drive.setBounds(body.removeFromTop(19));
+        q.setBounds(body.removeFromTop(19));
+        mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::min(body.getWidth()-8,index ? 135 : 156),14));
+        percent.setBounds(body.removeFromTop(18));
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        if (selected)
+        {
+            g.setColour(accent.withAlpha(active ? .13f : .07f));
+            g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1.f),4.f);
+        }
+    }
+    void mouseDown(const juce::MouseEvent&) override { choose(index); }
+};
+}

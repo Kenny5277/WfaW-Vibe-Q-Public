@@ -1,0 +1,18 @@
+if(WFAW_LIFECYCLE_TELEMETRY)
+    set(WFAW_PHASE "Engineering-02A")
+    set(WFAW_MILESTONE "Lifecycle Lab")
+    set(WFAW_FEATURES "Bounded in-memory saturation lifecycle observation and independent Windows qualification.")
+else()
+    set(WFAW_PHASE "7B.2B")
+    set(WFAW_MILESTONE "Full-Rate Tape Diagnostic")
+    set(WFAW_FEATURES "Full-rate Tape 8 and Tape 9 with corrected pristine processing, resizable diagnostic editor, native presets and bulk editing.")
+endif()
+
+function(wfaw_configure_phase7c_build_info)
+    set(WFAW_PHASE "7D.3")
+    set(WFAW_MILESTONE "UI Refinement and Visual Integration")
+    set(WFAW_FEATURES "Refined shared controls, contextual saturation editing, spectral overlays, and foldable processor panels.")
+    configure_file("${PROJECT_SOURCE_DIR}/cmake/BuildInfo.h.in"
+        "${PROJECT_BINARY_DIR}/generated/phase7c/BuildInfo.h" @ONLY)
+    message(STATUS "WfaW diagnostic Phase ${WFAW_PHASE} · ${WFAW_BUILD_REVISION} · ${WFAW_BUILD_DATE} UTC")
+endfunction()

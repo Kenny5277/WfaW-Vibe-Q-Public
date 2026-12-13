@@ -1,0 +1,29 @@
+{
+  "commit": "3db867bb543dc19a334e77736873a3010e7ffa97",
+  "files": [
+    {
+      "path": "plugins/WinVST/ToTape8/ToTape8.cpp",
+      "sha": "60c6356699e19ecba2a7ce1e7f355d3d14bee5a4"
+    },
+    {
+      "path": "plugins/WinVST/ToTape8/ToTape8.h",
+      "sha": "c5bf58b54a26ff1b3766df9a57dbd97cd37ec13a"
+    },
+    {
+      "path": "plugins/WinVST/ToTape8/ToTape8Proc.cpp",
+      "sha": "d4d407bafd707c8cb9cd0d8140a6d1fc98923b12"
+    },
+    {
+      "path": "plugins/WinVST/ToTape9/ToTape9.cpp",
+      "sha": "81ea01e5cb9e364de4a4d774841782b2b31d40d3"
+    },
+    {
+      "path": "plugins/WinVST/ToTape9/ToTape9.h",
+      "sha": "ac4569f3129ce4bdef404d4e9176a87f5ffeceb2"
+    },
+    {
+      "path": "plugins/WinVST/ToTape9/ToTape9Proc.cpp",
+      "sha": "ebae3c790668a8ec1d2c41e91c7268c4be160d1a"
+    }
+  ]
+}

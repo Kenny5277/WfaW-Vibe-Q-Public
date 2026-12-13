@@ -1,0 +1,235 @@
+#pragma once
+#include "../phase34a/FilterDesign.h"
+#include "OutputGain.h"
+#include <array>
+#include <type_traits>
+#include <cstddef>
+
+// Phase 1C standalone audio-thread-owned engine. No JUCE or heap ownership.
+namespace wfaw::dsp {
+inline constexpr std::size_t bandCount=24;
+struct BandTarget {
+    bool present=false, enabled=true;
+    BandSpec spec{};
+};
+struct EqTargets { std::array<BandTarget,bandCount> bands{}; bool bypass=false; };
+struct EngineOptions { double parameterMs=20., topologyMs=10., bypassMs=10.; unsigned controlInterval=4; };
+struct EngineStats { std::uint64_t invalidInput=0, overflow=0, coefficientDesigns=0; };
+inline bool sameSpec(const BandSpec& a,const BandSpec& b) noexcept {
+    return a.shape==b.shape && a.frequencyHz==b.frequencyHz && a.gainDb==b.gainDb && a.q==b.q;
+}
+inline bool validSpec(const BandSpec& b) noexcept {
+    return static_cast<unsigned>(b.shape)<=4 && std::isfinite(b.frequencyHz) && b.frequencyHz>=10. && b.frequencyHz<=30000.
+        && std::isfinite(b.gainDb) && std::abs(b.gainDb)<=30. && std::isfinite(b.q) && b.q>=.1 && b.q<=24.;
+}
+inline bool active(const BandTarget& t) noexcept { return t.present&&t.enabled; }
+inline bool sameTarget(const BandTarget&a,const BandTarget&b) noexcept {return a.present==b.present&&a.enabled==b.enabled&&sameSpec(a.spec,b.spec);}
+namespace engine_detail {
+struct Raw { double g=1,k=1,hp=1,bp=1,lp=1; };
+inline Raw rawDesign(const BandSpec& b,double fs) noexcept {
+    const double A=std::pow(10.,b.gainDb/40.), B=std::sqrt(A);
+    Raw r{std::tan(std::numbers::pi_v<double>*std::min(b.frequencyHz,.49*fs)/fs),std::numbers::sqrt2_v<double>,1,0,1};
+    switch(b.shape) {
+        case FilterShape::bell:r.k=1/(A*b.q);r.bp=A/b.q;break;
+        case FilterShape::lowShelf:r.g/=B;r.bp=r.k*A;r.lp=A*A;break;
+        case FilterShape::highShelf:r.g*=B;r.hp=A*A;r.bp=r.k*A;break;
+        case FilterShape::lowCut:r.lp=0;break;
+        case FilterShape::highCut:r.hp=0;break;
+    } return r;
+}
+inline Raw blend(Raw a,Raw b,double t) noexcept {
+    return {std::lerp(a.g,b.g,t),std::lerp(a.k,b.k,t),std::lerp(a.hp,b.hp,t),std::lerp(a.bp,b.bp,t),std::lerp(a.lp,b.lp,t)};
+}
+struct Coeff {double a1=1,a2=0,a3=0,m0=1,m1=0,m2=0;};
+inline Coeff coeff(Raw r) noexcept {
+    double a1=1/(1+r.g*(r.g+r.k)),a2=r.g*a1;
+    return {a1,a2,r.g*a2,r.hp,r.bp-r.hp*r.k,r.lp-r.hp};
+}
+inline bool identity(const BandSpec& b) noexcept {return b.gainDb==0. && static_cast<unsigned>(b.shape)<=2;}
+inline double clean(double v) noexcept {return std::abs(v)<std::numeric_limits<double>::min()?0.:v;}
+struct State {
+    double i1=0,i2=0;
+    double tick(double x,Coeff c,bool& bad) noexcept {
+        const double v3=x-i2,v1=c.a1*i1+c.a2*v3,v2=i2+c.a2*i1+c.a3*v3;
+        const double y=c.m0*x+c.m1*v1+c.m2*v2,n1=2*v1-i1,n2=2*v2-i2;
+        if(!std::isfinite(y)||!std::isfinite(n1)||!std::isfinite(n2)){bad=true;*this={};return 0.;}
+        i1=clean(n1);i2=clean(n2);return y;
+    }
+};
+struct Physical {double lf=0,db=0,lq=0;};
+inline Physical encode(BandSpec b) noexcept {return {std::log(b.frequencyHz),b.gainDb,std::log(b.q)};}
+inline Physical blend(Physical a,Physical b,double t) noexcept {return {std::lerp(a.lf,b.lf,t),std::lerp(a.db,b.db,t),std::lerp(a.lq,b.lq,t)};}
+inline BandSpec decode(Physical p,FilterShape shape) noexcept {return {shape,std::clamp(std::exp(p.lf),10.,30000.),std::clamp(p.db,-30.,30.),std::clamp(std::exp(p.lq),.1,24.)};}
+inline void increment(std::uint64_t& n) noexcept {if(n!=std::numeric_limits<std::uint64_t>::max())++n;}
+struct Path {
+    bool on=false, exactDry=true;
+    BandSpec target{}; Physical current{},from{},to{};
+    Raw raw{},segmentFrom{},segmentTo{}; Coeff c{};
+    unsigned pos=0,length=0,knotStart=0,knotEnd=0;
+    std::array<State,2> state{};
+    void init(bool enabled,BandSpec b,double fs,EngineStats& stats) noexcept {
+        *this={};on=enabled;target=b;current=from=to=encode(b);
+        if(on){raw=rawDesign(b,fs);c=coeff(raw);increment(stats.coefficientDesigns);exactDry=identity(b);}
+    }
+    void retarget(BandSpec b,unsigned samples) noexcept {
+        if(sameSpec(target,b))return;
+        target=b;from=current;to=encode(b);pos=1;length=samples;knotStart=knotEnd=0;
+        // Called after the current sample coefficient has advanced. The next sample
+        // moves toward the new target, even if retargeted on every sample.
+    }
+    void advance(double fs,unsigned interval,EngineStats& stats) noexcept {
+        if(!on||!length)return;
+        if(pos==0) {++pos; return;} // first sample uses prior coefficient exactly
+        const unsigned last=length-1;
+        if(pos==last) {
+            current=to;raw=rawDesign(target,fs);increment(stats.coefficientDesigns);c=coeff(raw);
+            exactDry=identity(target);if(exactDry)state={};length=pos=0;return;
+        }
+        if(pos>knotEnd){
+            knotStart=pos-1;knotEnd=std::min(last,knotStart+interval);
+            segmentFrom=raw;
+            auto next=knotEnd==last?target:decode(blend(from,to,double(knotEnd)/last),target.shape);
+            segmentTo=rawDesign(next,fs);increment(stats.coefficientDesigns);
+        }
+        current=blend(from,to,double(pos)/last);
+        raw=blend(segmentFrom,segmentTo,double(pos-knotStart)/(knotEnd-knotStart));
+        c=coeff(raw);
+        // An inaudible parameter change between two unity-gain designs stays dry.
+        exactDry=exactDry&&identity(target);++pos;
+    }
+    double tick(double x,unsigned ch,bool& bad) noexcept {return !on||exactDry?x:state[ch].tick(x,c,bad);}
+    std::complex<double> frozen(double f,double fs) const noexcept {
+        if(!on||exactDry)return 1.;
+        if(f==0)return raw.lp;
+        if(f==fs*.5)return raw.hp;
+        const double u=std::tan(std::numbers::pi_v<double>*f/fs)/raw.g;
+        const std::complex<double> s(0,u);const auto s2=s*s;
+        return (raw.hp*s2+raw.bp*s+raw.lp)/(s2+raw.k*s+1.);
+    }
+};
+struct Slot {
+    Path a{},b{}; BandTarget desired{}; unsigned fadePos=0,fadeLength=0; double mix=0;
+    bool needsWork() const noexcept {return fadeLength||a.length||a.on!=active(desired)||(a.on&&!sameSpec(a.target,desired.spec))||(a.on&&!a.exactDry);}
+    void init(BandTarget t,double fs,EngineStats& stats) noexcept {*this={};desired=t;a.init(active(t),t.spec,fs,stats);}
+    void begin(double fs,unsigned fade,EngineStats& stats) noexcept {
+        if(fadeLength)return;
+        const bool want=active(desired);
+        if(want!=a.on||(want&&a.target.shape!=desired.spec.shape)) {
+            b.init(want,desired.spec,fs,stats);fadePos=0;fadeLength=fade;mix=0;
+        }
+    }
+    void advance(double fs,unsigned ramp,unsigned fade,unsigned interval,EngineStats& stats) noexcept {
+        begin(fs,fade,stats);a.advance(fs,interval,stats);
+        if(fadeLength){b.advance(fs,interval,stats);mix=double(fadePos)/(fadeLength-1);}
+        else if(a.on){a.retarget(desired.spec,ramp);}
+    }
+    double tick(double x,unsigned ch,bool& bad) noexcept {
+        const auto y=a.tick(x,ch,bad);if(!fadeLength)return y;
+        const auto z=b.tick(x,ch,bad);if(mix==0.)return y;if(mix==1.)return z;
+        if((!a.on||a.exactDry)&&(!b.on||b.exactDry))return x;
+        return std::lerp(y,z,mix);
+    }
+    void finish() noexcept {if(fadeLength&&++fadePos==fadeLength){a=b;b={};fadeLength=fadePos=0;mix=0;}}
+    void clearChannel(unsigned ch) noexcept {a.state[ch]={};b.state[ch]={};}
+    std::complex<double> frozen(double f,double fs) const noexcept {auto h=a.frozen(f,fs);return fadeLength?h*(1.-mix)+b.frozen(f,fs)*mix:h;}
+};
+} // namespace engine_detail
+
+class EqEngine {
+    std::array<engine_detail::Slot,bandCount> slots_{};
+    EqTargets targets_{}; EngineStats stats_{}; EngineOptions opt_{};
+    double fs_=0,wet_=1,wetFrom_=1,wetTo_=1;
+    unsigned channels_=0,ramp_=0,fade_=0,bypassLength_=0,bypassPos_=0;
+    bool prepared_=false, bypassRamping_=false;
+    static unsigned duration(double fs,double ms) noexcept {return std::max(2u,static_cast<unsigned>(std::round(fs*ms*.001))+1u);}
+    static bool valid(const EqTargets& t) noexcept {for(const auto& b:t.bands)if(!validSpec(b.spec))return false;return true;}
+    void clearChannel(unsigned ch) noexcept {for(auto& s:slots_)s.clearChannel(ch);}
+public:
+    // All methods except external use of detached copies are single-owner calls.
+    // prepare/reset may only run with processing stopped. No cross-thread publication here.
+    bool prepare(double fs,unsigned channels,const EqTargets& initial={},EngineOptions o={}) noexcept {
+        if(!supportedSampleRate(fs)||(channels!=1&&channels!=2)||!valid(initial)||!std::isfinite(o.parameterMs)||!std::isfinite(o.topologyMs)||!std::isfinite(o.bypassMs)||o.parameterMs<.1||o.parameterMs>200||o.topologyMs<.1||o.topologyMs>200||o.bypassMs<.1||o.bypassMs>200||o.controlInterval<1||o.controlInterval>64)return false;
+        fs_=fs;channels_=channels;opt_=o;ramp_=duration(fs,o.parameterMs);fade_=duration(fs,o.topologyMs);bypassLength_=duration(fs,o.bypassMs);prepared_=true;reset(initial);return true;
+    }
+    bool reset(const EqTargets& t) noexcept {
+        if(!prepared_||!valid(t))return false;
+        targets_=t;stats_={};for(std::size_t i=0;i<bandCount;++i)slots_[i].init(t.bands[i],fs_,stats_);
+        wet_=wetFrom_=wetTo_=t.bypass?0.:1.;bypassPos_=0;bypassRamping_=false;return true;
+    }
+    bool setTargets(const EqTargets& t) noexcept {
+        if(!prepared_||!valid(t))return false;
+        for(std::size_t i=0;i<bandCount;++i)slots_[i].desired=t.bands[i];
+        targets_=t;return true;
+    }
+    bool setBand(std::size_t i,const BandTarget& t) noexcept {
+        if(!prepared_||i>=bandCount||!validSpec(t.spec))return false;
+        targets_.bands[i]=t;slots_[i].desired=t;return true;
+    }
+    bool setBypass(bool b) noexcept {
+        if(!prepared_)return false;
+        targets_.bypass=b;return true;
+    }
+    const EqTargets& targets() const noexcept {return targets_;}
+    EngineStats stats() const noexcept {return stats_;}
+    bool settled() const noexcept {
+        if(bypassRamping_||wetTo_!=(targets_.bypass?0.:1.))return false;
+        for(const auto& s:slots_)if(s.fadeLength||s.a.length||s.a.on!=active(s.desired)||(s.a.on&&!sameSpec(s.a.target,s.desired.spec)))return false;
+        return true;
+    }
+    static constexpr unsigned latencySamples() noexcept {return 0;}
+    // In-place planar float/double host buffers. No frame cap or heap scratch.
+    // Channel ranges must be valid and nonoverlapping for the entire frame count.
+    // Events are supplied between calls by the owner, splitting at known sample offsets.
+    template<class T> bool process(T* const* data,unsigned channels,std::size_t frames, gain::OutputGain* trim=nullptr) noexcept {
+        static_assert(std::is_same_v<T,float>||std::is_same_v<T,double>);
+        if(!prepared_||channels!=channels_)return false;
+        if(frames==0)return true;
+        if(!data||!data[0]||(channels==2&&(!data[1]||data[0]==data[1])))return false;
+        std::array<unsigned,bandCount> indices{};unsigned count=0;
+        for(unsigned i=0;i<bandCount;++i)if(slots_[i].needsWork())indices[count++]=i;
+        for(std::size_t n=0;n<frames;++n){
+            const double scale=trim ? trim->nextScale() : 1.;
+            if(bypassRamping_){wet_=std::lerp(wetFrom_,wetTo_,double(bypassPos_)/(bypassLength_-1));if(++bypassPos_==bypassLength_)bypassRamping_=false;}
+            const double desiredWet=targets_.bypass?0.:1.;
+            if(wetTo_!=desiredWet){wetFrom_=wet_;wetTo_=desiredWet;bypassPos_=1;bypassRamping_=true;}
+            for(unsigned j=0;j<count;++j)slots_[indices[j]].advance(fs_,ramp_,fade_,opt_.controlInterval,stats_);
+            for(unsigned ch=0;ch<channels;++ch){
+                const T input=data[ch][n];const double x=static_cast<double>(input);
+                if(!std::isfinite(x)){engine_detail::increment(stats_.invalidInput);clearChannel(ch);data[ch][n]=T(0);continue;}
+                bool bad=false;double y=x;
+                for(unsigned j=0;j<count&&!bad;++j)y=slots_[indices[j]].tick(y,ch,bad);
+                // Keep active wet paths warm in settled bypass. Preserve finite dry bits even if wet fails.
+                if(bad){clearChannel(ch);engine_detail::increment(stats_.overflow);if(wet_!=0.)data[ch][n]=T(0);continue;}
+                if(wet_==0.)continue;
+                if(scale!=1.)y*=scale; // trim wet signal before existing dry/wet bypass crossfade
+                if((count==0&&scale==1.)||(y==x&&(y!=0.||std::signbit(y)==std::signbit(x))))continue;
+                const double z=wet_==1.?y:std::lerp(x,y,wet_);
+                if(!std::isfinite(z)||std::abs(z)>static_cast<double>(std::numeric_limits<T>::max())){clearChannel(ch);engine_detail::increment(stats_.overflow);data[ch][n]=T(0);continue;}
+                // Skip writing unchanged dry values (including signed zero/subnormals).
+                if(z==x && (z!=0.||std::signbit(z)==std::signbit(x)))continue;
+                data[ch][n]=static_cast<T>(z);
+            }
+            for(unsigned j=0;j<count;++j)slots_[indices[j]].finish();
+        }return true;
+    }
+    // Response of the currently applied coefficients held fixed (not the response
+    // of a time-varying system). Single-owner diagnostic only.
+    std::optional<std::complex<double>> frozenResponse(double f) const noexcept {
+        if(!prepared_||!std::isfinite(f)||f<0||f>fs_*.5)return std::nullopt;
+        if(wet_==0.)return std::complex<double>{1.,0.};
+        std::complex<double> h=1.;for(const auto& s:slots_)h*=s.frozen(f,fs_);
+        h=(1.-wet_)+wet_*h;
+        if(!std::isfinite(h.real())||!std::isfinite(h.imag()))return std::nullopt;
+        return h;
+    }
+    // Target response, not instantaneous during transitions. UI must use an externally
+    // synchronized snapshot or its own copy of targets, never race the audio owner.
+    static std::optional<std::complex<double>> targetResponse(const EqTargets& t,double f,double fs) noexcept {
+        if(!valid(t)||!supportedSampleRate(fs)||!std::isfinite(f)||f<0||f>fs*.5)return std::nullopt;
+        std::complex<double> h=1.;if(t.bypass)return h;
+        for(const auto& b:t.bands)if(active(b)){engine_detail::Path p;EngineStats ignored;p.init(true,b.spec,fs,ignored);h*=p.frozen(f,fs);}
+        if(!std::isfinite(h.real())||!std::isfinite(h.imag()))return std::nullopt;
+        return h;
+    }
+};
+} // namespace wfaw::dsp
