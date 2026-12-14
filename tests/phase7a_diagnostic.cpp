@@ -328,7 +328,13 @@ bool designLabChecks()
     juce::TemporaryFile temporary(juce::String(".json"));
     juce::ScopedValueSetter<juce::File> useTemporary(visualPreferenceOverride(), temporary.getFile());
     auto plugin = std::unique_ptr<juce::AudioProcessor>(createPluginFilter());
-    auto editor = std::unique_ptr<juce::AudioProcessorEditor>(plugin->createEditorAndMakeActive());
+    const auto closeEditor = [processor = plugin.get()](juce::AudioProcessorEditor* editor)
+    {
+        processor->editorBeingDeleted(editor);
+        delete editor;
+    };
+    std::unique_ptr<juce::AudioProcessorEditor, decltype(closeEditor)> editor(
+        plugin->createEditorAndMakeActive(), closeEditor);
     if (!editor) return fail(__LINE__);
     const auto original = visualDesign(*editor);
     const auto encoded = exportVisualDesign(original);
