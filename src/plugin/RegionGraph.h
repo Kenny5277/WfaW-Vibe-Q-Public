@@ -131,9 +131,11 @@ public:
     {
         const auto area=plot();
         if (area.isEmpty()) return;
-        g.setColour(juce::Colour(0xff000000));
+        using Key = ui::VisualKey;
+        const auto& style=ui::visualDesign(*this);
+        g.setColour(ui::visualShade(juce::Colours::black,style.get(Key::background)));
         g.fillRoundedRectangle(getLocalBounds().toFloat(),9);
-        g.setColour(juce::Colour(0xff303137));
+        g.setColour(ui::visualContrast(juce::Colour(0xff303137),style.ratio(Key::separator)));
         g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(.5f),9,1);
         for (const auto i : order())
         {
@@ -147,7 +149,7 @@ public:
             {
                 const auto t=float(n)/float(points);
                 const auto weight=float(extractionWeight(hzAt(area.getX()+t*area.getWidth()),region,rate));
-                cloud.addColour(t,colour.withAlpha(.56f*weight*weight*region.mix));
+                cloud.addColour(t,colour.withAlpha(style.ratio(Key::cloud)*weight*weight*region.mix));
             }
             g.setGradientFill(cloud);
             g.fillRect(area);
@@ -157,11 +159,11 @@ public:
         for (std::size_t n=0;n<count;++n)
         {
             const auto line=lines[n];
-            g.setColour(juce::Colour(colours[std::size_t(line.level)]));
+            g.setColour(ui::visualContrast(juce::Colour(colours[std::size_t(line.level)]),style.ratio(Key::grid)));
             g.drawVerticalLine(juce::roundToInt(x(line.hz)),area.getY(),area.getBottom());
         }
         g.setColour(juce::Colour(0xffd4d4d9));
-        g.setFont(ui::sansFont(18.5f));
+        g.setFont(ui::visualFont(*this,18.5f,Key::axisType,juce::Font::bold,20.f));
         for (const int hz : {10,20,50,100,200,500,1000,2000,5000,10000,20000})
             g.drawText(hz>=1000 ? juce::String(hz/1000)+"k" : juce::String(hz),
                        juce::roundToInt(x(hz))-18,getHeight()-24,36,20,juce::Justification::centred);
@@ -170,12 +172,12 @@ public:
         {
             if (wide ? (db==-6 || db==6 || db==18) : db < -6) continue;
             const int py=juce::roundToInt(y(db));
-            g.setColour(juce::Colour(db==0 ? 0xff5c5e65 : 0xff232427));
+            g.setColour(ui::visualContrast(juce::Colour(db==0 ? 0xff5c5e65 : 0xff232427),style.ratio(Key::grid)));
             g.drawHorizontalLine(py,area.getX(),area.getRight());
             g.setColour(juce::Colour(0xffd4d4d9));
             g.drawText(juce::String(db),4,py-9,37,18,juce::Justification::centredRight);
         }
-        g.setFont(ui::sansFont(14.f));
+        g.setFont(ui::visualFont(*this,14.f,Key::axisType,juce::Font::bold,16.f));
         g.drawText("dBFS",getWidth()-88,4,40,18,juce::Justification::centredRight);
         for (int db : {0,-30,-60,-90})
             g.drawText(juce::String(db),getWidth()-39,juce::roundToInt(area.getY()-area.getHeight()*db/90.f)-8,
@@ -188,7 +190,7 @@ public:
             const auto c=ink(b.model);
             const float cy=centre(i).y;
             const float level=state.neutral || b.model==saturation::Model::neutral ? 0.f :
-                b.mix;
+                std::min(1.f,b.mix * style.ratio(Key::ribbon));
             if (!level) continue;
             for (int px=int(area.getX());px<=int(area.getRight());++px)
             {
@@ -209,19 +211,20 @@ public:
             if (showPre) spectrum(g,display.pre,false);
             if (showPost) spectrum(g,display.post,true);
         }
-        g.setFont(ui::sansFont(12.f));
+        g.setFont(ui::visualFont(*this,12.f,Key::axisType,juce::Font::bold,13.f));
         for (const auto i : order())
         {
             const auto& b=state.regions[i];
             if (!b.enabled && i!=current) continue;
-            const auto circle=juce::Rectangle<float>(15,15).withCentre(centre(i));
+            const auto diameter=15.f*style.ratio(Key::node);
+            const auto circle=juce::Rectangle<float>(diameter,diameter).withCentre(centre(i));
             const bool on=b.enabled && !state.neutral;
             g.setColour(juce::Colour(0xff101012));
             g.fillEllipse(circle.expanded(2));
             if (i==current)
             {
-                g.setColour(juce::Colours::white);
-                g.drawEllipse(circle.expanded(3),1.3f);
+                g.setColour(ui::visualRing(style,ink(b.model)));
+                g.drawEllipse(circle.expanded(float(style.get(Key::ringGap))),1.3f*style.ratio(Key::ring));
             }
             g.setColour(ink(b.model));
             if (on) g.fillEllipse(circle); else g.drawEllipse(circle,1.8f);

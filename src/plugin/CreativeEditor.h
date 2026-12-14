@@ -2,11 +2,16 @@
 #include "SaturationPresets.h"
 #include "RegionGraph.h"
 #include "SaturationStrip.h"
+#include "DesignLab.h"
 
 namespace wfaw::saturation_diagnostic {
 
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer
+#if WFAW_DESIGN_LAB
+    , public ui::VisualDesignHost
+#endif
 {
+    using Key = ui::VisualKey;
     static constexpr auto silent=juce::dontSendNotification;
     static constexpr auto choices=musicalModels;
     juce::AudioProcessor& owner;
@@ -21,7 +26,7 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     juce::Label brand,version,masterLabel,held,outputLabel,pending,details,info,qualityLabel,regionLabel,mixLabel;
     Quiet eqTab{"EQ"},satTab{"SAT"},eqOff,satOff,copy{"Copy"},paste{"Paste"},undo{"Undo"},redo{"Redo"};
     Quiet advanced{"Advanced"},match{"Match"},range{"Full"},focused{"Focused"},fold,collapse;
-    juce::ToggleButton pre{"Pre"},post{"Post"},comp{"Gain Compensation"};
+    ui::VisualToggle pre{"Pre"},post{"Post"},comp{"Gain Compensation"};
     MixBar master{true},regionMix{true};
     std::array<Quiet,6> factors,swatches;
     std::array<Quiet,3> modelsRow;
@@ -31,6 +36,13 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
          collapsed=Appearance::read("collapsed.txt")==1;
     int layoutMask{-1};
     int feedback{};
+#if WFAW_DESIGN_LAB
+    ui::VisualDesign design;
+    Quiet labButton{"Design Lab"};
+    ui::DesignLab lab;
+    bool labOpen{}, designDirty{};
+    int enlargedBy{}, storeTicks{};
+#endif
 
     struct Edit final : juce::UndoableAction
     {
@@ -92,6 +104,63 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
         else if (forward ? history.redo() : history.undo()) notify();
         refresh();
     }
+#if WFAW_DESIGN_LAB
+    void applyVisualDesign(const ui::VisualDesign& next, bool persist)
+    {
+        design = next;
+        look.palette = unsigned(design.get(Key::palette));
+        lab.showDesign(design);
+        layoutMask = -1;
+        resized();
+        equalizer.resized();
+        for (auto& strip : strips) strip.resized();
+        refresh();
+        repaint();
+        if (persist) { designDirty = true; storeTicks = 12; }
+    }
+
+    void saveVisualDesign()
+    {
+        if (!designDirty) return;
+        designDirty = false;
+        if (!ui::writeVisualPreference(ui::designPreferenceFile(), design))
+            lab.report("Unable to save the visual preference");
+    }
+
+    void setLabOpen(bool show)
+    {
+        if (labOpen == show) return;
+        labOpen = show;
+        lab.setVisible(show);
+        labButton.setToggleState(show, silent);
+        if (show)
+        {
+            lab.toFront(false);
+            if (const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(getScreenBounds()))
+            {
+                const auto right = display->userBounds.getRight();
+                if (right - float(getScreenBounds().getRight()) >= ui::DesignLab::width)
+                {
+                    const auto previousWidth = getWidth();
+                    setSize(previousWidth + ui::DesignLab::width, getHeight());
+                    enlargedBy = getWidth() - previousWidth;
+                }
+            }
+        }
+        else if (enlargedBy)
+        {
+            const auto restore = std::max(800, getWidth() - enlargedBy);
+            enlargedBy = 0;
+            setSize(restore, getHeight());
+        }
+        resized();
+        repaint();
+    }
+
+public:
+    const ui::VisualDesign& currentVisualDesign() const override { return design; }
+private:
+#endif
     void listen()
     {
         graph.traces(pre.getToggleState(),post.getToggleState());
@@ -137,6 +206,8 @@ public:
         masterLabel.setText("Amount",silent);
         mixLabel.setText("Mix",silent);
         outputLabel.setText("Output",silent);
+        for (auto* button : {&eqTab,&satTab,&copy,&paste,&undo,&redo}) button->fontRole=Key::headerType;
+        for (auto& button : modelsRow) button.fontRole=Key::contextType;
         eqTab.setName("EQ page");
         satTab.setName("Saturation page");
         advanced.setName("Advanced");
@@ -155,9 +226,11 @@ public:
         comp.onClick=[this]{modify([](auto& s){s.compensation=!s.compensation;});};
         match.onClick=[this]{port.match(active.load());refresh();};
         master.setName("Master Saturation Mix");
+        master.fontRole=Key::toolbarType;
         master.setRange(0,100,.1);
         master.setColour(juce::Slider::trackColourId,juce::Colours::white);
         regionMix.setName("Selected region Mix");
+        regionMix.fontRole=Key::contextType;
         regionMix.setRange(0,100,.1);
         regionMix.onDragStart=[this]{gesture(true);};
         regionMix.onDragEnd=[this]{gesture(false);};
@@ -223,9 +296,15 @@ public:
             option.underline=true;
             option.onClick=[this,i]
             {
+#if WFAW_DESIGN_LAB
+                auto next = design;
+                next.values[static_cast<std::size_t>(Key::palette)] = int(i);
+                applyVisualDesign(next, true);
+#else
                 look.palette=i;
                 if (!Appearance::save("palette.txt",int(i))) message("Save failed");
                 refresh();
+#endif
             };
             addChildComponent(option);
         }
@@ -262,7 +341,23 @@ public:
         graph.setWidth=[this](unsigned i,float q){region(i,[q](Region& r){r.q=q;});};
         setupAdvanced();
         setResizable(true,true);
+#if WFAW_DESIGN_LAB
+        setResizeLimits(800,574,1800,1034);
+        labButton.setName("Design Lab");
+        labButton.fontRole=Key::headerType;
+        labButton.onClick = [this]{ setLabOpen(!labOpen); };
+        addAndMakeVisible(labButton);
+        addChildComponent(lab);
+        lab.dismiss = [this]{ setLabOpen(false); };
+        lab.apply = [this](const ui::VisualDesign& next){ applyVisualDesign(next, true); };
+        auto preferred = ui::VisualDesign{};
+        preferred.values[static_cast<std::size_t>(Key::palette)] = int(look.palette);
+        design = ui::readVisualPreference(ui::designPreferenceFile()).value_or(preferred);
+        look.palette = unsigned(design.get(Key::palette));
+        lab.showDesign(design);
+#else
         setResizeLimits(800,574,1500,1034);
+#endif
         // Setting resize limits can already resize the embedded EQ.
         setSize(960,663);
         selectEnabled();
@@ -273,6 +368,9 @@ public:
     ~Editor() override
     {
         stopTimer();
+#if WFAW_DESIGN_LAB
+        saveVisualDesign();
+#endif
         graph.listen(nullptr);
         equalizer.sharedOutput().cancelGesture();
         removeChildComponent(&equalizer.sharedOutput());
@@ -283,7 +381,9 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colour(0xff0a0a0b));
+        const auto& style = ui::visualDesign(*this);
+        const auto frameRight = equalizer.getRight();
+        g.fillAll(ui::visualShade(juce::Colour(0xff0a0a0b), style.get(Key::background)));
         const auto tab=[&](const Quiet& dot,const Quiet& letters,bool selectedPage)
         {
             const bool hover=dot.isMouseOver() || letters.isMouseOver();
@@ -293,8 +393,8 @@ public:
         };
         tab(eqOff,eqTab,onEq);
         tab(satOff,satTab,!onEq);
-        g.setColour(juce::Colour(0xff2b2b2e));
-        g.drawHorizontalLine(43,12.f,float(getWidth()-12));
+        g.setColour(ui::visualContrast(juce::Colour(0xff2b2b2e), style.ratio(Key::separator)));
+        g.drawHorizontalLine(style.get(Key::headerHeight)-1,12.f,float(frameRight-12));
         const auto output=equalizer.sharedOutput().getBounds();
         g.drawVerticalLine(output.getRight()+7,10.f,33.f);
         if (!onEq)
@@ -303,7 +403,7 @@ public:
             g.drawVerticalLine(divider,float(mixLabel.getY()+5),float(mixLabel.getBottom()-5));
             const auto bar=collapse.getBounds();
             g.drawHorizontalLine(bar.getCentreY(),12.f,float(bar.getX()-5));
-            g.drawHorizontalLine(bar.getCentreY(),float(bar.getRight()+5),float(getWidth()-12));
+            g.drawHorizontalLine(bar.getCentreY(),float(bar.getRight()+5),float(frameRight-12));
             if (!collapsed)
             {
                 const auto global=strips[0].getBounds();
@@ -314,9 +414,19 @@ public:
 
     void resized() override
     {
+        const auto& style = ui::visualDesign(*this);
         auto body=getLocalBounds();
-        auto head=body.removeFromTop(44).reduced(12,7);
-        brand.setBounds(head.removeFromLeft(89));
+#if WFAW_DESIGN_LAB
+        if (labOpen && getWidth() >= 800 + ui::DesignLab::width)
+            lab.setBounds(body.removeFromRight(ui::DesignLab::width));
+        else if (labOpen)
+            lab.setBounds(body.withTrimmedLeft(body.getWidth() - ui::DesignLab::width)
+                              .withTrimmedTop(style.get(Key::headerHeight)));
+#endif
+        const auto frameWidth = body.getWidth();
+        const auto spacing = style.get(Key::controlSpacing);
+        auto head=body.removeFromTop(style.get(Key::headerHeight)).reduced(12,7);
+        brand.setBounds(head.removeFromLeft(89 + (style.get(Key::headerType)>0 || style.get(Key::typeScale)>110 ? 24 : 0)));
         qualityLabel.setBounds(head.removeFromLeft(38));
         auto saturation=head.removeFromRight(63);
         satOff.setBounds(saturation.removeFromLeft(23));
@@ -328,29 +438,39 @@ public:
         head.removeFromRight(15);
         equalizer.sharedOutput().setBounds(head.removeFromRight(75));
         outputLabel.setBounds(head.removeFromRight(53));
-        for(auto* b : {&copy,&paste,&undo,&redo}) b->setBounds(head.removeFromLeft(52));
+        for(auto* b : {&copy,&paste,&undo,&redo}) b->setBounds(head.removeFromLeft(52 + spacing));
+#if WFAW_DESIGN_LAB
+        labButton.setBounds(head.removeFromLeft(92 + spacing));
+#endif
         version.setBounds(head);
         eq->setBounds(body);
 
+
         auto panel=body.reduced(12,8);
-        auto toolbar=panel.removeFromTop(31);
+        auto toolbar=panel.removeFromTop(style.get(Key::toolbarHeight));
         pre.setBounds(toolbar.removeFromLeft(54));
         post.setBounds(toolbar.removeFromLeft(60));
-        master.setBounds(toolbar.removeFromRight(std::clamp(getWidth()/6,133,197)));
+        equalizer.sharedOutput().fontRole=Key::headerType;
+        equalizer.sharedOutput().updateVisualFont();
+        master.setBounds(toolbar.removeFromRight(std::clamp(frameWidth/6,133,197)));
         masterLabel.setBounds(toolbar.removeFromRight(67));
-        toolbar.removeFromRight(10);
+        toolbar.removeFromRight(10 + spacing);
         match.setBounds(toolbar.removeFromRight(54));
         held.setBounds(toolbar.removeFromRight(171));
-        comp.setBounds(toolbar.removeFromRight(154));
+        comp.setBounds(toolbar.removeFromRight(154 + spacing));
 
-        auto context=panel.removeFromTop(28);
+        const auto contextHeight = 28 + spacing;
+        auto context=panel.removeFromTop(contextHeight);
         advanced.setBounds(context.removeFromRight(78));
-        auto center=context.withSizeKeepingCentre(403,26).withX((getWidth()-403)/2);
+        const auto contextWidth = 403 + 3*spacing;
+        auto center=context.withSizeKeepingCentre(contextWidth,contextHeight-2).withX((frameWidth-contextWidth)/2);
         regionLabel.setBounds(center.removeFromLeft(44));
-        for (auto& b:modelsRow) b.setBounds(center.removeFromLeft(61).reduced(1,2));
+        for (auto& b:modelsRow) b.setBounds(center.removeFromLeft(61+spacing).reduced(1,2));
         center.removeFromLeft(8);
         mixLabel.setBounds(center.removeFromLeft(31));
         regionMix.setBounds(center);
+        master.updateVisualFont();
+        regionMix.updateVisualFont();
 
         if (advanced.getToggleState())
         {
@@ -369,15 +489,21 @@ public:
             details.setBounds(footer.removeFromLeft(footer.getWidth()/2));
             info.setBounds(footer);
         }
-        auto bottom=collapsed ? juce::Rectangle<int>{} : panel.removeFromBottom(136);
-        collapse.setBounds(panel.removeFromBottom(19).withSizeKeepingCentre(40,19));
+        const auto extras = style.get(Key::panelHeight) + 3*(ui::visualPanelRow(style)-19)
+                           + 2*style.get(Key::padding);
+        auto bottom=collapsed ? juce::Rectangle<int>{} : panel.removeFromBottom(136+extras);
+        const auto dividerHeight = 19 + style.get(Key::graphGap);
+        collapse.setBounds(panel.removeFromBottom(dividerHeight).withSizeKeepingCentre(40,dividerHeight));
         if (!collapsed)
         {
             unsigned count{};
             for (unsigned i=1;i<=8;++i) if (strips[i].isVisible()) ++count;
-            const auto globalWidth=folded ? std::max(155,bottom.getWidth()*2/int(count+2))
-                                          : bottom.getWidth()/5;
-            strips[0].setBounds(bottom.removeFromRight(globalWidth).withTrimmedLeft(4));
+            const auto fraction = style.get(Key::globalWidth);
+            const auto globalWeight = 8.f*float(fraction)/float(100-fraction);
+            const auto globalWidth = folded
+                ? std::max(140,juce::roundToInt(float(bottom.getWidth())*globalWeight/(float(count)+globalWeight)))
+                : bottom.getWidth()*fraction/100;
+            strips[0].setBounds(bottom.removeFromRight(std::min(globalWidth, bottom.getWidth()-26)).withTrimmedLeft(4));
             fold.setBounds(bottom.removeFromRight(22).withSizeKeepingCentre(22,34));
             for (unsigned i=1;i<=8;++i)
                 if (strips[i].isVisible())
@@ -391,6 +517,15 @@ public:
         range.setBounds(panel.getX()+185,panel.getY()+3,40,20);
         focused.toFront(false);
         range.toFront(false);
+#if WFAW_DESIGN_LAB
+        if (labOpen) lab.toFront(false);
+#endif
+        brand.setFont(ui::visualFont(*this,28.f,Key::headerType,juce::Font::bold,float(brand.getHeight()-2)));
+        for (auto* label : {&outputLabel,&qualityLabel})
+            label->setFont(ui::visualFont(*this,14.f,Key::headerType,juce::Font::bold,float(label->getHeight()-2)));
+        for (auto* label : {&held,&masterLabel,&pending,&mixLabel,&regionLabel})
+            label->setFont(ui::visualFont(*this,14.f,label==&mixLabel || label==&regionLabel
+                           ? Key::contextType : Key::toolbarType,juce::Font::bold,float(label->getHeight()-2)));
     }
 
 private:
@@ -548,6 +683,9 @@ private:
     }
     void timerCallback() override
     {
+#if WFAW_DESIGN_LAB
+        if (designDirty && --storeTicks <= 0) saveVisualDesign();
+#endif
         if (!isShowing()) return;
         if (!onEq) graph.pull();
         if (++ticks%3==0)

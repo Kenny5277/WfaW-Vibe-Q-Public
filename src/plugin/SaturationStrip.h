@@ -15,9 +15,12 @@ public:
     juce::Colour accent{0xffffffff};
     bool underline{}, dot{}, square{}, algorithm{}, flat{};
     int caret{};
+    ui::VisualKey fontRole{ui::VisualKey::toolbarType};
     void paintButton(juce::Graphics& g,bool over,bool pressed) override
     {
         const auto rect=getLocalBounds().toFloat();
+        const auto& style = ui::visualDesign(*this);
+        using Key = ui::VisualKey;
         const bool active=getToggleState();
         if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && !square && active))
         {
@@ -29,7 +32,10 @@ public:
         {
             const auto ink=active ? accent : algorithm ? accent.withAlpha(.47f) : juce::Colour(0xff626266);
             g.setColour(ink);
-            const auto mark=rect.withSizeKeepingCentre(square ? 11.f : 7.f,square ? 11.f : 7.f);
+            const auto wanted = square ? float(style.get(Key::swatch)) : 7.f * style.ratio(Key::dot);
+            const auto size = std::min(wanted, float(std::min(getWidth(), getHeight()))-2.f);
+            if (size <= 0.f) return;
+            const auto mark=rect.withSizeKeepingCentre(size,size);
             if (square) g.fillRoundedRectangle(mark,1);
             else g.fillEllipse(mark);
             return;
@@ -37,27 +43,32 @@ public:
         if (caret)
         {
             auto centre=rect.getCentre();
+            const auto scale=style.ratio(Key::caret);
             juce::Path path;
             if (std::abs(caret)==1)
             {
-                path.startNewSubPath(centre.x-4,centre.y-2*float(caret));
-                path.lineTo(centre.x,centre.y+2*float(caret));
-                path.lineTo(centre.x+4,centre.y-2*float(caret));
+                path.startNewSubPath(centre.x-(4)*scale,centre.y-(2*float(caret))*scale);
+                path.lineTo(centre.x,centre.y+(2*float(caret))*scale);
+                path.lineTo(centre.x+(4)*scale,centre.y-(2*float(caret))*scale);
             }
             else
             {
                 const auto direction=float(caret)/2.f;
-                path.startNewSubPath(centre.x-2*direction,centre.y-4);
-                path.lineTo(centre.x+2*direction,centre.y);
-                path.lineTo(centre.x-2*direction,centre.y+4);
+                path.startNewSubPath(centre.x-(2*direction)*scale,centre.y-(4)*scale);
+                path.lineTo(centre.x+(2*direction)*scale,centre.y);
+                path.lineTo(centre.x-(2*direction)*scale,centre.y+(4)*scale);
             }
             g.strokePath(path,juce::PathStrokeType(1.f));
             return;
         }
         if (algorithm) g.setColour(active ? accent : accent.withAlpha(.59f));
         if (flat && !dot) g.setColour(accent);
-        g.setFont(ui::sansFont(15.5f));
+        g.setFont(ui::visualFont(*this,15.5f,fontRole,juce::Font::bold,float(getHeight()-2)));
+#if WFAW_DESIGN_LAB
+        g.drawFittedText(getButtonText(),getLocalBounds().reduced(1,0),juce::Justification::centred,1,.55f);
+#else
         g.drawText(getButtonText(),getLocalBounds(),juce::Justification::centred,true);
+#endif
         if (active && underline)
             g.fillRoundedRectangle(rect.getX()+5,rect.getBottom()-2,rect.getWidth()-10,2,1);
     }
@@ -91,20 +102,47 @@ class BarLook final : public juce::LookAndFeel_V4
     void drawLinearSlider(juce::Graphics& g,int x,int y,int width,int height,float position,
                           float,float,juce::Slider::SliderStyle,juce::Slider& slider) override
     {
+        const auto thickness = float(ui::visualDesign(slider).get(ui::VisualKey::slider));
         const auto bar=juce::Rectangle<float>(float(x),float(y),float(width),float(height))
-                           .withSizeKeepingCentre(float(width),4.f);
+                           .withSizeKeepingCentre(float(width),std::min(thickness,float(height)));
         g.setColour(juce::Colour(0xff363638));
         g.fillRoundedRectangle(bar,2.f);
         g.setColour(slider.findColour(juce::Slider::trackColourId));
         g.fillRoundedRectangle(bar.withWidth(std::clamp(position-bar.getX(),0.f,bar.getWidth())),2.f);
     }
     int getSliderThumbRadius(juce::Slider&) override { return 0; }
+
+    juce::Label* createSliderTextBox(juce::Slider& slider) override
+    {
+        auto* label = juce::LookAndFeel_V4::createSliderTextBox(slider);
+        text = label;
+        return label;
+    }
+
+public:
+    void updateFont(const juce::Component& slider, ui::VisualKey role)
+    {
+        const auto& style=ui::visualDesign(slider);
+        if (style.get(role)==0 && style.get(ui::VisualKey::face)==0 &&
+            style.get(ui::VisualKey::typeScale)==100 && style.get(ui::VisualKey::weight)==0)
+        {
+            if (auto* label=text.getComponent())
+                label->setFont(juce::Font(juce::FontOptions(15.f)));
+        }
+        else if (auto* label=text.getComponent())
+            label->setFont(ui::visualFont(slider,15.f,role,juce::Font::plain,18.f));
+    }
+
+private:
+    juce::Component::SafePointer<juce::Label> text;
 };
 
 class MixBar final : public juce::Slider
 {
     BarLook look;
 public:
+    ui::VisualKey fontRole{ui::VisualKey::valueType};
+    void updateVisualFont() { look.updateFont(*this,fontRole); }
     explicit MixBar(bool inlineValue=false)
     {
         setLookAndFeel(&look);
@@ -137,6 +175,7 @@ public:
         for (auto* c : std::initializer_list<juce::Component*>{&enable,&number,&route,&hz,&drive,&q,&mix,&percent})
             addAndMakeVisible(*c);
         enable.dot=true;
+        number.fontRole=route.fontRole=ui::VisualKey::panelType;
         enable.setTooltip("Enable or disable processor");
         enable.onClick=[this]
         {
@@ -156,6 +195,7 @@ public:
         {
             auto& button=swatches[i];
             button.algorithm=true;
+            button.fontRole=ui::VisualKey::panelType;
             button.setButtonText(musicalNames[i]);
             button.setTooltip(musicalNames[i]);
             button.onClick=[this,i]
@@ -235,28 +275,39 @@ public:
 
     void resized() override
     {
-        auto body=getLocalBounds().reduced(3,2);
-        auto head=body.removeFromTop(21);
-        const auto label=(index ? head.withTrimmedRight(16) : head).withSizeKeepingCentre(index ? 39 : 74,21);
+        using Key = ui::VisualKey;
+        const auto& style = ui::visualDesign(*this);
+        const auto padding = style.get(Key::padding);
+        const auto sidePadding = index ? std::min(3+padding,std::max(2,(getWidth()-56)/2)) : 3+padding;
+        auto body = getLocalBounds().reduced(sidePadding,2+padding);
+        if (!index) body = body.reduced(style.get(Key::globalGap),0);
+        auto head = body.removeFromTop(21);
+        const auto numberArea = index ? head.withTrimmedRight(18) : head;
+        const auto label = numberArea.withSizeKeepingCentre(std::min(numberArea.getWidth(),index ? 39 : 74),21);
         enable.setBounds(label.withWidth(19));
         number.setBounds(label.withTrimmedLeft(19));
         route.setVisible(index!=0);
         route.setBounds(head.removeFromRight(18));
-        auto modelRow=body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 146),21);
+        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 146),21);
         for (int i=0;i<3;++i) swatches[std::size_t(i)].setBounds(modelRow.removeFromLeft(modelRow.getWidth()/(3-i)));
         hz.setVisible(index!=0); q.setVisible(index!=0);
-        hz.setBounds(body.removeFromTop(19));
-        drive.setBounds(body.removeFromTop(19));
-        q.setBounds(body.removeFromTop(19));
-        mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::min(body.getWidth()-8,index ? 135 : 156),14));
+        const auto row = ui::visualPanelRow(style);
+        const auto extra = style.get(Key::panelHeight);
+        body.removeFromTop(extra/2);
+        hz.setBounds(body.removeFromTop(row));
+        drive.setBounds(body.removeFromTop(row));
+        q.setBounds(body.removeFromTop(row));
+        mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::max(0,std::min(body.getWidth()-8,index ? 135 : 156)),14));
         percent.setBounds(body.removeFromTop(18));
+        percent.setFont(ui::visualFont(*this,15.f,Key::valueType,juce::Font::bold,17.f));
+        for (auto* field : {&hz,&drive,&q}) field->updateVisualFont();
     }
 
     void paint(juce::Graphics& g) override
     {
         if (selected)
         {
-            g.setColour(accent.withAlpha(active ? .13f : .07f));
+            g.setColour(accent.withAlpha((active ? .13f : .07f) * ui::visualDesign(*this).ratio(ui::VisualKey::highlight)));
             g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1.f),4.f);
         }
     }

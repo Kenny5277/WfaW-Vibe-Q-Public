@@ -2,6 +2,7 @@
 
 #include "EqEngine.h"
 #include "FilterGlyphs.h"
+#include "VisualDesign.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <algorithm>
 #include <charconv>
@@ -167,6 +168,14 @@ public:
             && (dragging || meterHovered);
     }
     void setSubtleFocus() { subtleFocus = true; repaint(); }
+    VisualKey fontRole{VisualKey::valueType};
+    void updateVisualFont()
+    {
+#if WFAW_DESIGN_LAB
+        editor.setFont(visualFont(*this,17.f,fontRole,juce::Font::bold,float(getHeight()-2)));
+#endif
+    }
+
     void setAccent(juce::Colour next)
     {
         if (accent == next) return;
@@ -274,8 +283,12 @@ public:
         }
         if (!isEnabled()) g.setOpacity(0.45f);
         g.setColour(accent);
-        g.setFont(sansFont(17.0f));
+        g.setFont(visualFont(*this,17.f,fontRole,juce::Font::bold,float(getHeight()-2)));
+#if WFAW_DESIGN_LAB
+        g.drawFittedText(displayText(), getLocalBounds().reduced(2, 0), alignment, 1, .5f);
+#else
         g.drawText(displayText(), getLocalBounds().reduced(2, 0), alignment, true);
+#endif
         if (!subtleFocus && (isMouseOverOrDragging() || hasKeyboardFocus(true)))
         {
             g.setColour(accent.withAlpha(0.7f));
@@ -880,26 +893,27 @@ public:
     void paintButton(juce::Graphics& g, bool highlighted, bool pressed) override
     {
         const auto center = getLocalBounds().toFloat().getCentre();
-        constexpr float span = 6.0f;
+        const auto scale = visualDesign(*this).ratio(VisualKey::caret);
+        const auto span = 6.f * scale;
         juce::Path arrow;
         if (direction == Direction::down || direction == Direction::up)
         {
             const auto sign = direction == Direction::down ? 1.0f : -1.0f;
-            arrow.addTriangle(center.x - span, center.y - sign * 3,
-                              center.x + span, center.y - sign * 3, center.x, center.y + sign * 4);
+            arrow.addTriangle(center.x - span, center.y - (sign * 3)*scale,
+                              center.x + span, center.y - (sign * 3)*scale, center.x, center.y + (sign * 4)*scale);
         }
         else if (horizontalChevron)
         {
             const auto sign = direction == Direction::right ? 1.0f : -1.0f;
-            arrow.startNewSubPath(center.x - sign * 2.5f, center.y - 4.5f);
-            arrow.lineTo(center.x + sign * 2.5f, center.y);
-            arrow.lineTo(center.x - sign * 2.5f, center.y + 4.5f);
+            arrow.startNewSubPath(center.x - (sign * 2.5f)*scale, center.y - (4.5f)*scale);
+            arrow.lineTo(center.x + (sign * 2.5f)*scale, center.y);
+            arrow.lineTo(center.x - (sign * 2.5f)*scale, center.y + (4.5f)*scale);
         }
         else
         {
             const auto sign = direction == Direction::right ? 1.0f : -1.0f;
-            arrow.addTriangle(center.x - sign * 3, center.y - span,
-                              center.x - sign * 3, center.y + span, center.x + sign * 4, center.y);
+            arrow.addTriangle(center.x - (sign * 3)*scale, center.y - span,
+                              center.x - (sign * 3)*scale, center.y + span, center.x + (sign * 4)*scale, center.y);
         }
         g.setColour(isEnabled() ? juce::Colours::white : juce::Colour(0xff55555b));
         if (horizontalChevron)

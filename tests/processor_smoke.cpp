@@ -5067,6 +5067,14 @@ int main(int argc, char** argv)
         require(savedTargets(*p).bands[23].present, "migration affected a separate instance");
         std::unique_ptr<juce::AudioProcessorEditor> editor(restored->createEditorAndMakeActive());
         require(editor && editor->getWidth() > 0 && editor->getHeight() > 0, "editor construction");
+        const auto containsLab = [](auto&& self, const juce::Component& node) -> bool
+        {
+            if (node.getName() == "Design Lab" || node.getName() == "Native Design Lab") return true;
+            for (auto* child : node.getChildren())
+                if (self(self, *child)) return true;
+            return false;
+        };
+        require(!containsLab(containsLab, *editor), "production editor includes development-only visual controls");
         require(restored->getActiveEditor() == editor.get(), "active editor registration");
         setGraphRange(*editor, 30);
         auto& pre = control<juce::ToggleButton>(*editor, "analyzer-pre");

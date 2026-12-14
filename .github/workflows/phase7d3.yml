@@ -1,4 +1,4 @@
-name: Phase 7D.3 visual integration Windows qualification
+name: Phase 7D.4 native design lab Windows qualification
 
 on:
   workflow_dispatch:
@@ -72,12 +72,9 @@ jobs:
             ./ci/resolve-tape-reference.ps1 -Version $version -Log out/logs/baselines.txt
           }
 
-      - name: Configure production and Phase 7D.3 Release
+      - name: Configure production and Phase 7D.4 Release
         run: |
-          cmake --preset windows-x64 -B build/c3a-production -DBUILD_TESTING=OFF 2>&1 |
-            Tee-Object out/logs/configure-production.txt
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --preset windows-x64 -DWFAW_SATURATION_CANDIDATES=ON -DWFAW_SATURATION_DIAGNOSTIC=OFF -DWFAW_LIFECYCLE_TELEMETRY=OFF -DWFAW_OVERSAMPLING_DIAGNOSTIC=ON -DWFAW_DRAG_DIAGNOSTICS=ON "-DWFAW_PHASE5E_CORE=$env:WFAW_PHASE5E_CORE" "-DWFAW_PHASE6_VST3=$env:WFAW_PHASE6_VST3" "-DWFAW_LIFECYCLE_BASELINE_VST3=$env:WFAW_PHASE7B2B_VST3" "-DWFAW_DIAGNOSTIC_BUILD_ID=$($env:GITHUB_SHA.Substring(0,7))" 2>&1 |
+          cmake --preset windows-x64 -DWFAW_SATURATION_CANDIDATES=ON -DWFAW_DESIGN_LAB=ON -DWFAW_SATURATION_DIAGNOSTIC=OFF -DWFAW_LIFECYCLE_TELEMETRY=OFF -DWFAW_OVERSAMPLING_DIAGNOSTIC=ON -DWFAW_DRAG_DIAGNOSTICS=ON "-DWFAW_PHASE5E_CORE=$env:WFAW_PHASE5E_CORE" "-DWFAW_PHASE6_VST3=$env:WFAW_PHASE6_VST3" "-DWFAW_LIFECYCLE_BASELINE_VST3=$env:WFAW_PHASE7B2B_VST3" "-DWFAW_DIAGNOSTIC_BUILD_ID=$($env:GITHUB_SHA.Substring(0,7))" 2>&1 |
             Tee-Object out/logs/configure-phase7c.txt
           exit $LASTEXITCODE
 
@@ -124,11 +121,17 @@ jobs:
           $code = Select-String -LiteralPath $projects.FullName -SimpleMatch 'JucePlugin_PluginCode=0x57767163'
           if (!$definition -or !$code) { throw 'Candidate project lacks the generated bundle ID or plugin code' }
           "Generated bundle ID: $bundleId; plugin code: Wvqc (0x57767163)" >> out/logs/identity.txt
-          Copy-Item -LiteralPath "$env:BUILD_DIR/generated/phase7c/BuildInfo.h" -Destination out/logs/phase7d3-build-info.h
+          $productionProject = Join-Path $env:BUILD_DIR 'WfaWVibeQ.vcxproj'
+          if (!(Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_DESIGN_LAB=1') -or
+              (Select-String -LiteralPath $productionProject -SimpleMatch 'WFAW_DESIGN_LAB=1')) {
+            throw 'The design lab must be diagnostic-only'
+          }
+          'Design Lab enabled for the candidate and excluded from production' >> out/logs/identity.txt
+          Copy-Item -LiteralPath "$env:BUILD_DIR/generated/phase7c/BuildInfo.h" -Destination out/logs/phase7d4-build-info.h
 
       - name: Run functional CTests
         env:
-          WFAW_SATURATION_SCREENSHOT: ${{ github.workspace }}/out/logs/phase7d3-editor.png
+          WFAW_SATURATION_SCREENSHOT: ${{ github.workspace }}/out/logs/phase7d4-editor.png
           WFAW_EXPECTED_PHASE: '7B.2B'
         run: |
           $env:WFAW_EXPECTED_REVISION = $env:GITHUB_SHA.Substring(0,7)
@@ -149,7 +152,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
-      - name: Validate production and Phase 7D.3 at strictness 5
+      - name: Validate production and Phase 7D.4 at strictness 5
         run: |
           ./ci/validate-vst3.ps1 -BundleDirectory $env:VST3_DIR -LogDirectory out/logs/production
           ./ci/validate-vst3.ps1 -BundleDirectory $env:SATURATION_DIR -LogDirectory out/logs/phase7c -ProductName $env:PRODUCT -ExpectedLatency 138 -NativeLatencyEvidence "$env:BUILD_DIR/Testing/Temporary/LastTest.log"
@@ -159,10 +162,10 @@ jobs:
         env:
           REFERENCE_REVIEW: ${{ inputs.reference_review }}
         run: |
-          $info=Get-Content out/logs/phase7d3-build-info.h -Raw
-          if (!$info.Contains('"7D.3"') -or !$info.Contains($env:GITHUB_SHA.Substring(0,7))) { throw 'Build metadata' }
-          Get-Content out/logs/phase7d3-build-info.h
-          if (!(Test-Path out/logs/phase7d3-editor.png)) { throw 'Missing graph capture' }
+          $info=Get-Content out/logs/phase7d4-build-info.h -Raw
+          if (!$info.Contains('"7D.4"') -or !$info.Contains($env:GITHUB_SHA.Substring(0,7))) { throw 'Build metadata' }
+          Get-Content out/logs/phase7d4-build-info.h
+          if (!(Test-Path out/logs/phase7d4-editor.png)) { throw 'Missing graph capture' }
           ./ci/package-qualification.ps1 -IncludeReferences:($env:REFERENCE_REVIEW -eq 'true')
 
       - name: Bound qualification evidence
@@ -177,7 +180,7 @@ jobs:
         if: always() && steps.evidence.outputs.ready == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: phase7d3-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: phase7d4-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             out/logs/
             build/windows-x64/Testing/Temporary/
@@ -197,7 +200,7 @@ jobs:
         if: inputs.reference_review
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: phase7d3-reference-review-${{ github.run_id }}-${{ github.run_attempt }}
+          name: phase7d4-reference-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/reference-review/
           if-no-files-found: error
           compression-level: 0

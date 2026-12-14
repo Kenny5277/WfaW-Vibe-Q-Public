@@ -3,6 +3,7 @@
 #if WFAW_SATURATION_CANDIDATES
  #include "RegionGraph.h"
  #include "SaturationStrip.h"
+ #include "DesignLab.h"
  #include <complex>
 #endif
 #include <chrono>
@@ -310,6 +311,127 @@ bool captureReasons()
     return peak == 2.f && port.overload();
 }
 
+#if WFAW_SATURATION_CANDIDATES
+juce::Component* findVisualControl(juce::Component& parent, const juce::String& name)
+{
+    if (parent.getName() == name) return &parent;
+    for (auto* child : parent.getChildren())
+        if (auto* match = findVisualControl(*child, name)) return match;
+    return nullptr;
+}
+
+#if WFAW_DESIGN_LAB
+bool designLabChecks()
+{
+    using namespace wfaw::ui;
+    const auto fail = [](int line){ std::cerr << "Design Lab test line " << line << '\n'; return false; };
+    juce::TemporaryFile temporary(juce::String(".json"));
+    juce::ScopedValueSetter<juce::File> useTemporary(visualPreferenceOverride(), temporary.getFile());
+    auto plugin = std::unique_ptr<juce::AudioProcessor>(createPluginFilter());
+    auto editor = std::unique_ptr<juce::AudioProcessorEditor>(plugin->createEditorAndMakeActive());
+    if (!editor) return fail(__LINE__);
+    const auto original = visualDesign(*editor);
+    const auto encoded = exportVisualDesign(original);
+    if (importVisualDesign(encoded) != original || importVisualDesign("{}")) return fail(__LINE__);
+    auto object = juce::JSON::parse(encoded);
+    object.getDynamicObject()->setProperty("version",2);
+    if (importVisualDesign(juce::JSON::toString(object))) return fail(__LINE__);
+    object.getDynamicObject()->setProperty("version",1);
+    object.getDynamicObject()->getProperty("visual").getDynamicObject()->setProperty("cloud", 101);
+    if (importVisualDesign(juce::JSON::toString(object))) return fail(__LINE__);
+    juce::MemoryBlock before, after;
+    plugin->getStateInformation(before);
+
+    auto* lab=dynamic_cast<DesignLab*>(findVisualControl(*editor,"Native Design Lab"));
+    auto* graph=dynamic_cast<RegionGraph*>(findVisualControl(*editor,"Saturation regions"));
+    auto* typography=dynamic_cast<juce::Slider*>(findVisualControl(*editor,"Typography"));
+    auto* header=dynamic_cast<juce::Slider*>(findVisualControl(*editor,"Header height"));
+    auto* eqPage=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"EQ page"));
+    auto* satPage=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Saturation page"));
+    auto* open=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Design Lab"));
+    if (!lab || !graph || !typography || !header || !eqPage || !satPage || !open || lab->isVisible()) return fail(__LINE__);
+    const auto baselineGraph=graph->getBounds();
+    open->onClick();
+    editor->setSize(800,574);
+    if (!lab->isVisible() || lab->getWidth()!=DesignLab::width || !editor->getLocalBounds().contains(lab->getBounds()))
+        return fail(__LINE__);
+    auto extreme=original;
+    for (std::size_t n=0;n<extreme.values.size();++n) extreme.values[n]=visualFields[n].maximum;
+    const auto restored=importVisualDesign(exportVisualDesign(extreme));
+    if (!restored || *restored!=extreme) return fail(__LINE__);
+    lab->apply(*restored);
+    if (graph->getWidth()!=776 || graph->getHeight()<100 || visualDesign(*graph)!=extreme) return fail(__LINE__);
+    for (unsigned slot=1;slot<=8;++slot)
+    {
+        const auto* column=dynamic_cast<Strip*>(findVisualControl(*editor,"Region "+juce::String(slot)));
+        if (!column || column->getWidth()<60 || column->number.getBounds().intersects(column->route.getBounds()) ||
+            !column->getLocalBounds().contains(column->q.getBounds()) ||
+            !column->getLocalBounds().contains(column->percent.getBounds())) return fail(__LINE__);
+    }
+    const auto graphY=graph->getY();
+    header->setValue(51,juce::sendNotificationSync);
+    typography->setValue(113,juce::sendNotificationSync);
+    if (graph->getY()>=graphY || visualDesign(*editor).get(VisualKey::typeScale)!=113 ||
+        visualDesign(*editor).get(VisualKey::headerHeight)!=51) return fail(__LINE__);
+    eqPage->onClick();
+    if (graph->isVisible() || !lab->isVisible()) return fail(__LINE__);
+    const auto shared=visualDesign(*editor);
+    const auto* eq = editor->getChildComponent(0);
+    if (!eq || !eq->isVisible() || visualDesign(*eq)!=shared ||
+        eq->getY()!=shared.get(VisualKey::headerHeight)) return fail(__LINE__);
+    editor->setSize(1180,680);
+    if (lab->getX()!=880 || !editor->getLocalBounds().contains(lab->getBounds())) return fail(__LINE__);
+    satPage->onClick();
+    if (!graph->isVisible() || graph->getWidth()>=1180-ui::DesignLab::width) return fail(__LINE__);
+    plugin->getStateInformation(after);
+    if (before!=after) return fail(__LINE__);
+    editor.reset(); // Flush the final visual edit into the isolated file.
+    if (readVisualPreference(temporary.getFile()) != shared) return fail(__LINE__);
+    editor.reset(plugin->createEditorAndMakeActive());
+    if (!editor || visualDesign(*editor)!=shared) return fail(__LINE__);
+    lab=dynamic_cast<DesignLab*>(findVisualControl(*editor,"Native Design Lab"));
+    if (!lab || lab->isVisible() || !lab->apply) return fail(__LINE__);
+    juce::TextButton* reset{};
+    for (auto* child : lab->getChildren())
+        if (auto* button=dynamic_cast<juce::TextButton*>(child);
+            button && button->getButtonText()=="Reset to 7D.3 Defaults")
+            reset=button;
+    if (!reset || !reset->onClick) return fail(__LINE__);
+    reset->onClick();
+    graph=dynamic_cast<RegionGraph*>(findVisualControl(*editor,"Saturation regions"));
+    if (!graph || graph->getBounds()!=baselineGraph || visualDesign(*editor)!=baselineDesign) return fail(__LINE__);
+    plugin->getStateInformation(after);
+    if (after!=before) return fail(__LINE__);
+
+    if (const auto file = juce::SystemStats::getEnvironmentVariable("WFAW_SATURATION_SCREENSHOT", {}); file.isNotEmpty())
+    {
+        auto* button=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Design Lab"));
+        if (!button) return fail(__LINE__);
+        button->onClick();
+        editor->setSize(1260,663);
+        const auto write=[&](const char* suffix)
+        {
+            juce::FileOutputStream stream{juce::File(file+suffix)};
+            return stream.openedOk() && juce::PNGImageFormat{}.writeImageToStream(
+                editor->createComponentSnapshot(editor->getLocalBounds()), stream);
+        };
+        auto sample=baselineDesign;
+        sample.values[static_cast<std::size_t>(VisualKey::typeScale)]=115;
+        sample.values[static_cast<std::size_t>(VisualKey::cloud)]=32;
+        sample.values[static_cast<std::size_t>(VisualKey::panelHeight)]=12;
+        lab->apply(sample);
+        if (!write(".lab-sat.png")) return fail(__LINE__);
+        auto* page=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"EQ page"));
+        if (!page) return fail(__LINE__);
+        page->onClick();
+        if (!write(".lab-eq.png")) return fail(__LINE__);
+    }
+    std::cout << "Design Lab profile, live layout, isolated persistence, reopen and reset checks passed\n";
+    return true;
+}
+#endif
+#endif
+
 bool diagnosticPresets()
 {
     using namespace wfaw;
@@ -383,7 +505,7 @@ bool diagnosticPresets()
     std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
     if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 #if WFAW_SATURATION_CANDIDATES
-    if (juce::String(build::phase) != "7D.3" || juce::String(build::milestone) != "UI Refinement and Visual Integration")
+    if (juce::String(build::phase) != "7D.4" || juce::String(build::milestone) != "Native Design Lab and Unified Visual System")
         return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
     auto expectedSymmetric = presets::make(presets::Id::global8, 4);
@@ -829,6 +951,9 @@ int main(int argc, char**)
     std::cout<<"7D.2 Master Mix, held correction, quiet-end guard, ramp continuity, blend Match and recall passed\n";
     if (!sectionBoundaries<float>() || !sectionBoundaries<double>()) { std::cerr<<"Section validation failed\n"; return 2; }
     std::cout<<"7D.2 paired analyzer boundaries and four independent bypass combinations passed in both precisions\n";
+#endif
+#if WFAW_DESIGN_LAB
+    if (!designLabChecks()) return 2;
 #endif
     const bool editorPassed=diagnosticPresets();
     if (!editorPassed)

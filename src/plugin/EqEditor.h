@@ -145,7 +145,7 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
                 g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 5.0f);
             }
             g.setColour(accent);
-            g.setFont(sansFont(captionSize));
+            g.setFont(visualFont(*this,captionSize,VisualKey::panelType,juce::Font::bold,float(getHeight()-2)));
             g.drawText(getButtonText(), getLocalBounds().reduced(2, 0), juce::Justification::centred);
         }
         bool keyPressed(const juce::KeyPress& key) override
@@ -172,7 +172,7 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
             }
             g.setColour(getToggleState() || highlighted || pressed || hasKeyboardFocus(false)
                             ? juce::Colours::white : juce::Colour(0xffacacb2));
-            g.setFont(sansFont(17.5f));
+            g.setFont(visualFont(*this,17.5f,VisualKey::toolbarType,juce::Font::bold,float(getHeight()-2)));
             g.drawText(getButtonText(), bounds, juce::Justification::centred);
         }
     private:
@@ -189,15 +189,15 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
             g.setColour(juce::Colour(focused || pressed ? 0xff38383c : hovered ? 0xff2b2b2e : 0xff202024));
             g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 6.0f);
             g.setColour(isEnabled() ? juce::Colours::white : juce::Colour(0xff89898d));
-            g.setFont(sansFont(16.0f));
+            g.setFont(visualFont(*this,16.f,VisualKey::toolbarType,juce::Font::bold,float(getHeight()-2)));
             g.drawText(getButtonText(), getLocalBounds(), juce::Justification::centred);
         }
     };
 
-    class SubtleToggle final : public juce::ToggleButton
+    class SubtleToggle final : public VisualToggle
     {
     public:
-        using ToggleButton::ToggleButton;
+        using VisualToggle::VisualToggle;
         void paintButton(juce::Graphics& g, bool hovered, bool pressed) override
         {
             if (hasKeyboardFocus(false))
@@ -205,7 +205,7 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
                 g.setColour(juce::Colour(0xff202023));
                 g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 5.0f);
             }
-            ToggleButton::paintButton(g, hovered, pressed);
+            VisualToggle::paintButton(g, hovered, pressed);
         }
     };
 
@@ -230,7 +230,8 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
         void setAccent(juce::Colour value) { accent = value; repaint(); }
         void paintButton(juce::Graphics& g, bool highlighted, bool pressed) override
         {
-            auto circle = getLocalBounds().toFloat().withSizeKeepingCentre(14, 14);
+            auto circle = getLocalBounds().toFloat().withSizeKeepingCentre(14.f*visualDesign(*this).ratio(VisualKey::dot),
+                                                                     14.f*visualDesign(*this).ratio(VisualKey::dot));
             if (hasKeyboardFocus(false))
             {
                 g.setColour(accent.withAlpha(0.15f));
@@ -621,8 +622,9 @@ public:
         resetGrab();
         resetMarquee();
         auto area = getLocalBounds().reduced(12);
+        const auto& style = visualDesign(*this);
        #if WFAW_SATURATION_CANDIDATES
-        auto header=area.removeFromTop(31);
+        auto header=area.removeFromTop(style.get(VisualKey::toolbarHeight));
         analyzerGrab.setVisible(false);
         bypass.setVisible(false);
         title.setVisible(false);
@@ -657,7 +659,10 @@ public:
         trace.record({"editor.resize", "resized", -1, getWidth(), getHeight()});
        #endif
         help.setBounds({});
-        overviewBounds = area.removeFromBottom(overviewOpen ? 130 : 18);
+        const auto gap = style.get(VisualKey::graphGap);
+        const auto panelExtra = style.get(VisualKey::panelHeight) + 2*style.get(VisualKey::padding)
+                              + 2*style.get(VisualKey::lineSpacing) + 3*(visualPanelRow(style)-19);
+        overviewBounds = area.removeFromBottom((overviewOpen ? 130+panelExtra : 18) + gap);
         auto overview = overviewBounds;
         overviewToggle.setBounds(overview.removeFromBottom(18).withSizeKeepingCentre(36, 18));
         overviewToggle.setDirection(overviewOpen ? VectorArrowButton::Direction::down
@@ -669,7 +674,7 @@ public:
             auto nav = overview.removeFromTop(17);
             previousPage.setBounds(nav.removeFromLeft(36));
             nextPage.setBounds(nav.removeFromRight(36));
-            overviewColumns = overview;
+            overviewColumns = overview.withTrimmedTop(gap);
         }
         else
             overviewColumns = {};
@@ -700,15 +705,16 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colours::black);
+        const auto& style = visualDesign(*this);
+        g.fillAll(visualShade(juce::Colours::black, style.get(VisualKey::background)));
         if (snapshot && overviewOpen)
             for (std::size_t i = overviewStart; i < overviewStart + 8; ++i)
                 if (selected.test(i) && !columnRects[i].isEmpty())
                 {
-                    g.setColour(colour(i).withAlpha(0.22f));
+                    g.setColour(colour(i).withAlpha(.22f * style.ratio(VisualKey::highlight)));
                     g.fillRoundedRectangle(columnRects[i].toFloat().reduced(1), 7.0f);
                 }
-        g.setColour(juce::Colour(0xff303137));
+        g.setColour(visualContrast(juce::Colour(0xff303137),style.ratio(VisualKey::separator)));
         g.drawRoundedRectangle(graphBounds.toFloat(), 9.0f, 1.0f);
         if (curves && curves->maxHz < plotMaxHz)
         {
@@ -716,15 +722,15 @@ public:
             g.setColour(juce::Colour(0xff18181b));
             g.fillRect(plotBounds.toFloat().withLeft(start));
         }
-        g.setColour(juce::Colour(0xff232427));
+        g.setColour(visualContrast(juce::Colour(0xff232427),style.ratio(VisualKey::grid)));
         g.strokePath(grid, juce::PathStrokeType(1.0f));
         constexpr std::array gridColours{0xff626262u, 0xff424242u, 0xff282828u};
         for (std::size_t i = 0; i < frequencyLines.size(); ++i)
         {
-            g.setColour(juce::Colour(gridColours[i]));
+            g.setColour(visualContrast(juce::Colour(gridColours[i]),style.ratio(VisualKey::grid)));
             g.strokePath(frequencyLines[i], juce::PathStrokeType(i == 0 ? 1.2f : 1.0f));
         }
-        g.setColour(juce::Colour(0xff5c5e65));
+        g.setColour(visualContrast(juce::Colour(0xff5c5e65),style.ratio(VisualKey::grid)));
         g.drawHorizontalLine(juce::roundToInt(screen(1000, 0).y), static_cast<float>(plotBounds.getX()),
                              static_cast<float>(plotBounds.getRight()));
         paintSpectrum(g);
@@ -1251,6 +1257,10 @@ private:
                 for (auto* component : overviewComponents(i)) component->setVisible(false);
             return;
         }
+        const auto& style = visualDesign(*this);
+        const auto line = 19 + style.get(VisualKey::lineSpacing);
+        const auto parameterRow = visualPanelRow(style);
+        const auto padding = style.get(VisualKey::padding);
         auto columns = overviewColumns;
         for (std::size_t i = 0; i < slotCount; ++i)
         {
@@ -1262,26 +1272,28 @@ private:
             }
             auto column = columns.removeFromLeft(columns.getWidth() / static_cast<int>(8 - (i - overviewStart)));
             columnRects[i] = column;
-            column = column.reduced(2, 0);
+            column = column.reduced(2+padding, padding);
+            column.removeFromTop(style.get(VisualKey::panelHeight)/2);
             const bool occupied = snapshot && snapshot->targets.bands[i].present;
             slots[i].setVisible(true);
             overviewDynamics[i].setVisible(occupied && snapshot->targets.bands[i].dynamics.enabled);
             if (occupied)
             {
-                const auto headingRow = column.removeFromTop(19);
+                const auto headingRow = column.removeFromTop(line);
                 overviewDynamics[i].setBounds(headingRow.withWidth(25));
-                auto heading = headingRow.withSizeKeepingCentre(47, 19);
+                auto heading = headingRow.withSizeKeepingCentre(47, line);
                 overviewEnabled[i].setBounds(heading.removeFromLeft(21));
                 slots[i].setBounds(heading);
-                const auto filterRow = column.removeFromTop(19);
+                const auto filterRow = column.removeFromTop(line);
                 overviewPlacement[i].setBounds(filterRow.withLeft(filterRow.getRight() - 22));
-                overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(46, 19));
-                overviewFrequency[i].setBounds(column.removeFromTop(19).withSizeKeepingCentre(80, 19));
-                overviewGain[i].setBounds(column.removeFromTop(19).withSizeKeepingCentre(80, 19));
-                overviewQ[i].setBounds(column.removeFromTop(19).withSizeKeepingCentre(80, 19));
+                overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(46, line));
+                overviewFrequency[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
+                overviewGain[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
+                overviewQ[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
             }
             else
                 slots[i].setBounds(column);
+            for (auto* field : {&overviewFrequency[i], &overviewGain[i], &overviewQ[i]}) field->updateVisualFont();
             for (auto* component : std::array<juce::Component*, 6>{&overviewEnabled[i], &overviewShape[i],
                     &overviewFrequency[i], &overviewGain[i], &overviewQ[i], &overviewPlacement[i]})
                 component->setVisible(occupied);
@@ -3062,14 +3074,14 @@ private:
 
     void paintAxes(juce::Graphics& g) const
     {
-        g.setFont(sansFont(18.5f));
+        g.setFont(visualFont(*this,18.5f,VisualKey::axisType,juce::Font::bold,22.f));
         g.setColour(juce::Colour(0xffd4d4d9));
         g.drawText("EQ dB", plotBounds.getX() + 3, plotBounds.getY() - 22, 43, 18,
                    juce::Justification::centredLeft);
         for (const auto db : gainTicks(graphRangePreference))
             g.drawText(juce::String(db), plotBounds.getX() - 41, juce::roundToInt(screen(10, db).y) - 9,
                        34, 18, juce::Justification::centredRight);
-        g.setFont(sansFont(14.0f));
+        g.setFont(visualFont(*this,14.f,VisualKey::axisType,juce::Font::bold,19.f));
         g.drawText("dBFS", plotBounds.getRight() - 40, plotBounds.getY() - 22, 36, 18,
                    juce::Justification::centredRight);
         for (int db : {0, -30, -60, -90})
@@ -3078,7 +3090,7 @@ private:
             g.drawText(juce::String(db), plotBounds.getRight() + 4, juce::roundToInt(y) - 8,
                        38, 16, juce::Justification::centredLeft);
         }
-        g.setFont(sansFont(18.5f));
+        g.setFont(visualFont(*this,18.5f,VisualKey::axisType,juce::Font::bold,22.f));
         for (const int hz : ticks)
             g.drawText(hz >= 1000 ? juce::String(hz / 1000) + "k" : juce::String(hz),
                        juce::roundToInt(screen(hz, 0).x) - 18, plotBounds.getBottom() + 4,
@@ -3656,6 +3668,7 @@ private:
         if (!curves || !snapshot)
             return;
         g.setFont(sansFont(12.0f));
+        const auto& style = visualDesign(*this);
         // Selected handles are painted last. Hit-test ties still use the stable slot index.
         for (const bool selectedPass : {false, true})
             for (std::size_t i = 0; i < slots.size(); ++i)
@@ -3664,11 +3677,12 @@ private:
                 if (!band.present || selected.test(i) != selectedPass)
                     continue;
                 const auto position = node(i);
-                const auto bounds = juce::Rectangle<float>(21, 21).withCentre(position);
+                const auto diameter = 21.f*style.ratio(VisualKey::node);
+                const auto bounds = juce::Rectangle<float>(diameter, diameter).withCentre(position);
                 if (selectedPass)
                 {
-                    g.setColour(juce::Colours::white);
-                    g.drawEllipse(bounds.expanded(3.0f), 1.5f);
+                    g.setColour(visualRing(style,colour(i)));
+                    g.drawEllipse(bounds.expanded(float(style.get(VisualKey::ringGap))), 1.5f*style.ratio(VisualKey::ring));
                 }
                 if (auditionSlot == i && hasAudibleAudition())
                 {
