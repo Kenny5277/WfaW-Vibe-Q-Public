@@ -382,7 +382,7 @@ bool designLabChecks()
     editor->setSize(1180,680);
     if (lab->getX()!=880 || !editor->getLocalBounds().contains(lab->getBounds())) return fail(__LINE__);
     satPage->onClick();
-    if (!graph->isVisible() || graph->getWidth()>=1180-ui::DesignLab::width) return fail(__LINE__);
+    if (!graph->isVisible() || graph->getWidth()>=1180-DesignLab::width) return fail(__LINE__);
     plugin->getStateInformation(after);
     if (before!=after) return fail(__LINE__);
     editor.reset(); // Flush the final visual edit into the isolated file.
