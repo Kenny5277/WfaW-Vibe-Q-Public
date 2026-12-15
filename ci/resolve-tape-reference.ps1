@@ -21,7 +21,29 @@ if (!$paths.Count -or (Compare-Object @($ref.files.Keys) $paths -CaseSensitive))
     throw "Reference $Version file inventory mismatch"
 }
 foreach ($path in $paths) {
-    $digest = (Get-FileHash -LiteralPath (Join-Path $source $path)).Hash.ToLowerInvariant()
+    $file = Join-Path $source $path
+    if ($Version -eq '7D.2' -and $path -ceq 'src/plugin/SaturationDiagnostic.h') {
+        # Pin the complete reviewed 356e8fe header AND verify the original 7D.2 bytes.
+        $bytes = [IO.File]::ReadAllBytes($file)
+        $reviewed = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        if ($reviewed -cne 'ce5ad2191085a1f12cf33d8a363c519352abf424701fc1fca14a61efbcd4aa38') {
+            throw "Reference $Version reviewed A/B header SHA-256 mismatch for $path"
+        }
+        # Latin-1 maps bytes one-to-one. Undo only the literal LF-delimited identity edit in memory.
+        $identity = @(
+            '#if WFAW_SLOT_A'
+            'inline constexpr char product[] = "WfaW Vibe Q A";'
+            '#elif WFAW_SLOT_B'
+            'inline constexpr char product[] = "WfaW Vibe Q B";'
+            '#elif WFAW_SATURATION_CANDIDATES'
+        ) -join "`n"
+        $header = [Text.Encoding]::Latin1.GetString($bytes)
+        $original = $header.Replace($identity, '#if WFAW_SATURATION_CANDIDATES')
+        $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+            [Text.Encoding]::Latin1.GetBytes($original))).ToLowerInvariant()
+    } else {
+        $digest = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+    }
     if ($digest -cne $ref.files[$path]) { throw "Reference $Version SHA-256 mismatch for $path" }
 }
 "Phase $Version verified $($paths.Count) protected source files" >> $logPath
