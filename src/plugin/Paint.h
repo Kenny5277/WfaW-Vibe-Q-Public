@@ -1,5 +1,6 @@
 #pragma once
 #include "SaturationDiagnostic.h"
+#include "VisualDesign.h"
 
 namespace wfaw::saturation_diagnostic {
 struct Palette
@@ -27,10 +28,16 @@ inline constexpr std::array palettes{
 struct Appearance
 {
     unsigned palette{};
+    static juce::File& directoryOverride()
+    {
+        static juce::File directory;
+        return directory;
+    }
     static juce::File file(const char* key)
     {
+        if (directoryOverride()!=juce::File{}) return directoryOverride().getChildFile(key);
         return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-            .getChildFile("WfaW/Vibe Q/Saturation").getChildFile(key);
+            .getChildFile("WfaW/Vibe Q/Saturation").getChildFile(ui::developmentSlot).getChildFile(key);
     }
     static int read(const char* key)
     {

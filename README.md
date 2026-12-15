@@ -22,7 +22,9 @@ Open **Design Lab** in the shared header and scroll through the appearance contr
 
 ## Windows diagnostic packages and source
 
-Open the successful Actions run and download the Phase 7D.4 package from **Artifacts**. Extract the package and then its diagnostic ZIP. To install, copy the complete `.vst3` bundle into the Windows VST3 directory used by your host, then rescan plug-ins. Build metadata and qualification status are specific to the run.
+Phase 7D.5 targets WfaW Vibe Q A. Subsequent development builds alternate A and B via `WFAW_DEVELOPMENT_SLOT` with matching workflow identity checks. Each slot has separate visual preferences and starts with Profile 03. Reset restores the 7D.3 layout. Sessions recall whichever build occupies the slot, so keep the exact archives for comparison and use production for durable sessions.
+
+After qualification, open the successful Actions run and download the Phase 7D.5 package from **Artifacts**. Extract the package and then its diagnostic ZIP. To install, copy the complete `.vst3` bundle into the Windows VST3 directory used by your host, then rescan plug-ins. Build metadata and qualification status are specific to the run.
 
 The run summary and the package's `SOURCE.txt` link to the exact public project revision and pinned JUCE source archives under AGPLv3 §6(d), at no charge. The project revision contains the build presets, qualification recipes and frozen source used for any separately packaged reference builds. To reproduce the visible build revision, check out that exact project commit in Git before configuring. The source instructions and license notices are also in the diagnostic bundle under `Contents/Resources/Notices`.
 

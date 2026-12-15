@@ -26,6 +26,7 @@ class RegionGraph final : public juce::Component
     float span() const { return wide ? 66.f : 36.f; }
     double rate{48000.};
     Point last;
+    std::optional<Point> hoverPoint;
 
     juce::Rectangle<float> plot() const
     {
@@ -167,6 +168,7 @@ public:
         for (const int hz : {10,20,50,100,200,500,1000,2000,5000,10000,20000})
             g.drawText(hz>=1000 ? juce::String(hz/1000)+"k" : juce::String(hz),
                        juce::roundToInt(x(hz))-18,getHeight()-24,36,20,juce::Justification::centred);
+        g.setFont(ui::fitVisualText(g.getCurrentFont(),"Drive dB",90));
         g.drawText("Drive dB",48,4,94,19,juce::Justification::centredLeft);
         for (int db : {-36,-24,-12,-6,0,6,12,18,24,30})
         {
@@ -178,6 +180,7 @@ public:
             g.drawText(juce::String(db),4,py-9,37,18,juce::Justification::centredRight);
         }
         g.setFont(ui::visualFont(*this,14.f,Key::axisType,juce::Font::bold,16.f));
+        g.setFont(ui::fitVisualText(g.getCurrentFont(),"dBFS",39));
         g.drawText("dBFS",getWidth()-88,4,40,18,juce::Justification::centredRight);
         for (int db : {0,-30,-60,-90})
             g.drawText(juce::String(db),getWidth()-39,juce::roundToInt(area.getY()-area.getHeight()*db/90.f)-8,
@@ -211,12 +214,15 @@ public:
             if (showPre) spectrum(g,display.pre,false);
             if (showPost) spectrum(g,display.post,true);
         }
-        g.setFont(ui::visualFont(*this,12.f,Key::axisType,juce::Font::bold,13.f));
+        const auto hover=hoverNode();
         for (const auto i : order())
         {
             const auto& b=state.regions[i];
             if (!b.enabled && i!=current) continue;
             const auto diameter=15.f*style.ratio(Key::node);
+            auto numberFont=ui::visualFont(*this,12.f,Key::axisType,juce::Font::bold,std::min(13.f,diameter-1.f));
+            numberFont.setHeight(std::min(numberFont.getHeight(),diameter-1.f));
+            g.setFont(numberFont);
             const auto circle=juce::Rectangle<float>(diameter,diameter).withCentre(centre(i));
             const bool on=b.enabled && !state.neutral;
             g.setColour(juce::Colour(0xff101012));
@@ -225,6 +231,11 @@ public:
             {
                 g.setColour(ui::visualRing(style,ink(b.model)));
                 g.drawEllipse(circle.expanded(float(style.get(Key::ringGap))),1.3f*style.ratio(Key::ring));
+            }
+            else if (i==hover)
+            {
+                g.setColour(ui::visualTextInk(ink(b.model)).withAlpha(.72f));
+                g.drawEllipse(circle.expanded(3.f),1.2f);
             }
             g.setColour(ink(b.model));
             if (on) g.fillEllipse(circle); else g.drawEllipse(circle,1.8f);
@@ -314,8 +325,25 @@ public:
         moveNode(i,std::clamp(float(hzAt(p.x)),20.f,20000.f),
                  locked(b) ? b.driveDb : 30.f-span()*(p.y-plot().getY())/plot().getHeight(),true);
     }
-    void mouseDown(const juce::MouseEvent& e) override { begin(e.position); }
-    void mouseUp(const juce::MouseEvent&) override { dragging=0; if (gesture) gesture(false); }
+    unsigned hoverNode() const { return hoverPoint && !dragging ? hit(*hoverPoint) : 0u; }
+    void visibilityChanged() override { if (!isVisible()) hoverPoint.reset(); }
+    void mouseMove(const juce::MouseEvent& e) override
+    {
+        const auto previous=hoverPoint ? hit(*hoverPoint) : 0u;
+        hoverPoint=e.position;
+        if (previous!=hit(e.position)) repaint();
+    }
+    void mouseEnter(const juce::MouseEvent& e) override { mouseMove(e); }
+    void mouseExit(const juce::MouseEvent&) override { hoverPoint.reset(); repaint(); }
+    void mouseDown(const juce::MouseEvent& e) override { begin(e.position); repaint(); }
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        dragging=0;
+        if (gesture) gesture(false);
+        if (getLocalBounds().contains(e.getPosition())) hoverPoint=e.position;
+        else hoverPoint.reset();
+        repaint();
+    }
     void mouseDrag(const juce::MouseEvent& e) override { drag(e.position,e.mods.isShiftDown()); }
     void mouseDoubleClick(const juce::MouseEvent& e) override { place(e.position); }
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override

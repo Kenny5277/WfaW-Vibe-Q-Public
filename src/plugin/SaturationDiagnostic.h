@@ -15,7 +15,11 @@ namespace wfaw::saturation_diagnostic {
 using saturation::Settings;
 using saturation::MatchStatus;
 inline constexpr auto latency = saturation::latency;
-#if WFAW_SATURATION_CANDIDATES
+#if WFAW_SLOT_A
+inline constexpr char product[] = "WfaW Vibe Q A";
+#elif WFAW_SLOT_B
+inline constexpr char product[] = "WfaW Vibe Q B";
+#elif WFAW_SATURATION_CANDIDATES
 inline constexpr char product[] = "WfaW Vibe Q Saturation Candidates";
 #elif WFAW_LIFECYCLE_TELEMETRY
 inline constexpr char product[] = "WfaW Vibe Q Lifecycle Lab";

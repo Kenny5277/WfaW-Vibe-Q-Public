@@ -144,9 +144,16 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
                 g.setColour(accent.withAlpha(getToggleState() ? 0.14f : 0.10f));
                 g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 5.0f);
             }
+           #if WFAW_SATURATION_CANDIDATES
+            g.setColour(visualTextInk(accent));
+            g.setFont(visualFont(*this,captionSize,VisualKey::panelType,juce::Font::bold,float(getHeight()-2)));
+            g.setFont(fitVisualText(g.getCurrentFont(),getButtonText(),getWidth()-5));
+            g.drawFittedText(getButtonText(), getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, .7f);
+           #else
             g.setColour(accent);
             g.setFont(visualFont(*this,captionSize,VisualKey::panelType,juce::Font::bold,float(getHeight()-2)));
             g.drawText(getButtonText(), getLocalBounds().reduced(2, 0), juce::Justification::centred);
+           #endif
         }
         bool keyPressed(const juce::KeyPress& key) override
         {
@@ -172,7 +179,14 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
             }
             g.setColour(getToggleState() || highlighted || pressed || hasKeyboardFocus(false)
                             ? juce::Colours::white : juce::Colour(0xffacacb2));
+           #if WFAW_SATURATION_CANDIDATES
+            g.setFont(visualFont(*this,rangeFocus ? 14.5f : 17.5f,
+                                 rangeFocus ? VisualKey::axisType : VisualKey::toolbarType,
+                                 juce::Font::bold,float(getHeight()-2)));
+            g.setFont(fitVisualText(g.getCurrentFont(),getButtonText(),getWidth()-3));
+           #else
             g.setFont(visualFont(*this,17.5f,VisualKey::toolbarType,juce::Font::bold,float(getHeight()-2)));
+           #endif
             g.drawText(getButtonText(), bounds, juce::Justification::centred);
         }
     private:
@@ -190,6 +204,9 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
             g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 6.0f);
             g.setColour(isEnabled() ? juce::Colours::white : juce::Colour(0xff89898d));
             g.setFont(visualFont(*this,16.f,VisualKey::toolbarType,juce::Font::bold,float(getHeight()-2)));
+           #if WFAW_SATURATION_CANDIDATES
+            g.setFont(fitVisualText(g.getCurrentFont(),getButtonText(),getWidth()-3));
+           #endif
             g.drawText(getButtonText(), getLocalBounds(), juce::Justification::centred);
         }
     };
@@ -509,7 +526,11 @@ public:
             initOverviewField(overviewQ[i], i, "q", NumericField::Kind::q, 24);
             auto& dynamics = overviewDynamics[i];
             initButton(dynamics, "overview-dynamics-" + number(i), 0);
+           #if WFAW_SATURATION_CANDIDATES
+            dynamics.setCaptionSize(12.5f);
+           #else
             dynamics.setCaptionSize(10.5f);
+           #endif
             dynamics.setButtonText("DYN");
             dynamics.setWantsKeyboardFocus(true);
             dynamics.onClick = [this, i]
@@ -613,6 +634,15 @@ public:
     }
 
    #if WFAW_SATURATION_CANDIDATES
+    Point nodeCentre(std::size_t index) const
+    {
+        return snapshot && index<slotCount && snapshot->targets.bands[index].present ? node(index) : Point{};
+    }
+    std::optional<std::size_t> hoverNode() const
+    {
+        if (cursor && !graphDragSource) return nodeHit(*cursor);
+        return {};
+    }
     NumericField& sharedOutput() { return outputGainField; }
     void sharedHistory(bool redo) { stepHistory(redo); }
     bool historyReady(bool redo) { return redo ? edits.canRedo() : edits.canUndo(); }
@@ -636,18 +666,29 @@ public:
         title.setBounds(header.removeFromLeft(149));
         buildBadge.setBounds(header.removeFromLeft(81).reduced(3, 8));
        #endif
+        #if WFAW_SATURATION_CANDIDATES
+        analyzerPre.setBounds(header.removeFromLeft(66).reduced(2, 3));
+        analyzerPost.setBounds(header.removeFromLeft(74).reduced(2, 3));
+        analyzerSidechain.setBounds(header.removeFromLeft(58).reduced(2, 3));
+        #else
         analyzerPre.setBounds(header.removeFromLeft(56).reduced(2, 3));
         analyzerPost.setBounds(header.removeFromLeft(62).reduced(2, 3));
         analyzerSidechain.setBounds(header.removeFromLeft(46).reduced(2, 3));
+        #endif
+       #if !WFAW_SATURATION_CANDIDATES
         bypass.setBounds(header.removeFromRight(79).reduced(3));
         redoButton.setBounds(header.removeFromRight(49).reduced(3));
         undoButton.setBounds(header.removeFromRight(49).reduced(3));
-       #if !WFAW_SATURATION_CANDIDATES
         analyzerGrab.setBounds(header.removeFromLeft(63).reduced(2, 3));
        #endif
         auditionButton.setBounds(header.removeFromLeft(40));
+        #if WFAW_SATURATION_CANDIDATES
+        for (auto& button : responseButtons)
+            button.setBounds(header.removeFromLeft(50).reduced(1, 5));
+        #else
         for (auto& button : responseButtons)
             button.setBounds(header.removeFromLeft(34).reduced(0, 5));
+        #endif
         analyzerStatus.setBounds(header);
         info.setBounds({});
         info.setVisible(false);
@@ -683,20 +724,29 @@ public:
         graphBounds = area;
         const auto controls = area.removeFromTop(26);
         plotBounds = area.withTrimmedLeft(48).withTrimmedRight(46).withTrimmedBottom(28);
+       #if WFAW_SATURATION_CANDIDATES
+        auto ranges = controls.withLeft(plotBounds.getX() + 72);
+        for (auto& button : rangeButtons)
+            button.setBounds(ranges.removeFromLeft(42));
+        outputLabel.setVisible(false);
+        // Output is in the shared header, so reclaim its former graph space.
+        auto automatic = controls.withRight(plotBounds.getRight() - 46).removeFromRight(300);
+        autoGainButton.setBounds(automatic.removeFromLeft(75).reduced(1, 2));
+        matchButton.setBounds(automatic.removeFromRight(67));
+        autoGainStatus.setBounds(automatic.reduced(3, 0));
+        fitAutoGainStatus();
+       #else
         auto ranges = controls.withLeft(plotBounds.getX() + 44);
         for (auto& button : rangeButtons)
             button.setBounds(ranges.removeFromLeft(46));
         auto trimBounds = controls.withRight(plotBounds.getRight() - 46).removeFromRight(138);
-       #if WFAW_SATURATION_CANDIDATES
-        outputLabel.setVisible(false);
-       #else
         outputGainField.setBounds(trimBounds.removeFromRight(80).reduced(1, 1));
         outputLabel.setBounds(trimBounds);
-       #endif
         auto automatic = controls.withRight(trimBounds.getX() - 10).removeFromRight(196);
         autoGainButton.setBounds(automatic.removeFromLeft(58).reduced(1, 2));
         matchButton.setBounds(automatic.removeFromRight(53));
         autoGainStatus.setBounds(automatic.reduced(3, 0));
+       #endif
         layoutOverview();
         rebuildGrid();
         rebuildCurves();
@@ -804,6 +854,7 @@ public:
     void visibilityChanged() override
     {
        #if WFAW_SATURATION_CANDIDATES
+        if (!isVisible()) cursor.reset();
         updateSpectrumWorker();
        #endif
         if (!isVisible())
@@ -1279,6 +1330,21 @@ private:
             overviewDynamics[i].setVisible(occupied && snapshot->targets.bands[i].dynamics.enabled);
             if (occupied)
             {
+               #if WFAW_SATURATION_CANDIDATES
+                const auto headingRow = column.removeFromTop(line);
+                auto headingSpace = headingRow;
+                if (snapshot->targets.bands[i].dynamics.enabled)
+                    overviewDynamics[i].setBounds(headingSpace.removeFromRight(
+                        std::min(44, std::max(30, headingSpace.getWidth() / 3))));
+                else
+                    overviewDynamics[i].setBounds({});
+                auto heading = headingSpace.withSizeKeepingCentre(std::min(47, headingSpace.getWidth()), line);
+                overviewEnabled[i].setBounds(heading.removeFromLeft(21));
+                slots[i].setBounds(heading);
+                auto filterRow = column.removeFromTop(line);
+                overviewPlacement[i].setBounds(filterRow.removeFromRight(26));
+                overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(std::min(46,filterRow.getWidth()), line));
+               #else
                 const auto headingRow = column.removeFromTop(line);
                 overviewDynamics[i].setBounds(headingRow.withWidth(25));
                 auto heading = headingRow.withSizeKeepingCentre(47, line);
@@ -1287,6 +1353,7 @@ private:
                 const auto filterRow = column.removeFromTop(line);
                 overviewPlacement[i].setBounds(filterRow.withLeft(filterRow.getRight() - 22));
                 overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(46, line));
+               #endif
                 overviewFrequency[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
                 overviewGain[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
                 overviewQ[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
@@ -2400,6 +2467,13 @@ private:
         return true;
     }
 
+   #if WFAW_SATURATION_CANDIDATES
+    void fitAutoGainStatus()
+    {
+        autoGainStatus.setFont(fitVisualText(visualFont(*this,14.f,VisualKey::toolbarType,juce::Font::bold,18.f),
+                                            autoGainStatus.getText(),autoGainStatus.getWidth()-12));
+    }
+   #endif
     void refresh()
     {
         if (!readCurrent())
@@ -2409,9 +2483,18 @@ private:
         matchButton.setEnabled(snapshot->autoGain && snapshot->gainView.canMatch);
         const auto view = snapshot->gainView;
         const auto value = (view.held.db > 0 ? "+" : "") + juce::String(view.held.db, 1) + " dB";
-        autoGainStatus.setText(snapshot->autoGain ? (view.waiting || !view.held.valid ? (view.held.valid ? value + " · …" : juce::String("Waiting"))
+        const auto statusText = snapshot->autoGain ? (view.waiting || !view.held.valid ? (view.held.valid ? value + " · …" : juce::String("Waiting"))
                                                                   : view.held.limited ? value + " max" : value)
-                                                 : juce::String{}, juce::dontSendNotification);
+                                                 : juce::String{};
+       #if WFAW_SATURATION_CANDIDATES
+        if (autoGainStatus.getText()!=statusText)
+        {
+            autoGainStatus.setText(statusText, juce::dontSendNotification);
+            fitAutoGainStatus();
+        }
+       #else
+        autoGainStatus.setText(statusText, juce::dontSendNotification);
+       #endif
         const bool targetsChanged = !painted || !sameStaticTargets(snapshot->targets, painted->targets)
                                    || snapshot->sampleRate != painted->sampleRate || snapshot->channels != painted->channels;
         if (!targetsChanged && painted->revision == snapshot->revision && painted->auxChannels == snapshot->auxChannels
@@ -3076,12 +3159,21 @@ private:
     {
         g.setFont(visualFont(*this,18.5f,VisualKey::axisType,juce::Font::bold,22.f));
         g.setColour(juce::Colour(0xffd4d4d9));
-        g.drawText("EQ dB", plotBounds.getX() + 3, plotBounds.getY() - 22, 43, 18,
+       #if WFAW_SATURATION_CANDIDATES
+        constexpr int captionWidth = 68;
+        g.setFont(fitVisualText(visualFont(*this,16.f,VisualKey::axisType,juce::Font::bold,18.f),"EQ dB",captionWidth));
+       #else
+        constexpr int captionWidth = 43;
+       #endif
+        g.drawText("EQ dB", plotBounds.getX() + 3, plotBounds.getY() - 22, captionWidth, 18,
                    juce::Justification::centredLeft);
         for (const auto db : gainTicks(graphRangePreference))
             g.drawText(juce::String(db), plotBounds.getX() - 41, juce::roundToInt(screen(10, db).y) - 9,
                        34, 18, juce::Justification::centredRight);
         g.setFont(visualFont(*this,14.f,VisualKey::axisType,juce::Font::bold,19.f));
+       #if WFAW_SATURATION_CANDIDATES
+        g.setFont(fitVisualText(g.getCurrentFont(),"dBFS",35));
+       #endif
         g.drawText("dBFS", plotBounds.getRight() - 40, plotBounds.getY() - 22, 36, 18,
                    juce::Justification::centredRight);
         for (int db : {0, -30, -60, -90})
@@ -3669,6 +3761,9 @@ private:
             return;
         g.setFont(sansFont(12.0f));
         const auto& style = visualDesign(*this);
+       #if WFAW_SATURATION_CANDIDATES
+        const auto hover = hoverNode();
+       #endif
         // Selected handles are painted last. Hit-test ties still use the stable slot index.
         for (const bool selectedPass : {false, true})
             for (std::size_t i = 0; i < slots.size(); ++i)
@@ -3677,13 +3772,24 @@ private:
                 if (!band.present || selected.test(i) != selectedPass)
                     continue;
                 const auto position = node(i);
+               #if WFAW_SATURATION_CANDIDATES
+                const auto diameter = 15.f*style.ratio(VisualKey::node);
+               #else
                 const auto diameter = 21.f*style.ratio(VisualKey::node);
+               #endif
                 const auto bounds = juce::Rectangle<float>(diameter, diameter).withCentre(position);
                 if (selectedPass)
                 {
                     g.setColour(visualRing(style,colour(i)));
                     g.drawEllipse(bounds.expanded(float(style.get(VisualKey::ringGap))), 1.5f*style.ratio(VisualKey::ring));
                 }
+               #if WFAW_SATURATION_CANDIDATES
+                else if (hover && *hover == i)
+                {
+                    g.setColour(visualTextInk(colour(i)).withAlpha(.72f));
+                    g.drawEllipse(bounds.expanded(3.f), 1.2f);
+                }
+               #endif
                 if (auditionSlot == i && hasAudibleAudition())
                 {
                     g.setColour(juce::Colour(gold));

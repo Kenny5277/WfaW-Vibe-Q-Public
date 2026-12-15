@@ -23,7 +23,7 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     Appearance look;
     RegionGraph graph;
     std::array<Strip,9> strips;
-    juce::Label brand,version,masterLabel,held,outputLabel,pending,details,info,qualityLabel,regionLabel,mixLabel;
+    juce::Label brand,buildLabel,version,masterLabel,held,outputLabel,pending,details,info,qualityLabel,regionLabel,mixLabel;
     Quiet eqTab{"EQ"},satTab{"SAT"},eqOff,satOff,copy{"Copy"},paste{"Paste"},undo{"Undo"},redo{"Redo"};
     Quiet advanced{"Advanced"},match{"Match"},range{"Full"},focused{"Focused"},fold,collapse;
     ui::VisualToggle pre{"Pre"},post{"Post"},comp{"Gain Compensation"};
@@ -189,7 +189,7 @@ public:
          port(controls),active(quality)
     {
         addAndMakeVisible(*eq);
-        for (auto* c : std::initializer_list<juce::Component*>{&brand,&version,&copy,&paste,&undo,&redo,
+        for (auto* c : std::initializer_list<juce::Component*>{&brand,&buildLabel,&version,&copy,&paste,&undo,&redo,
              &eqTab,&satTab,&eqOff,&satOff,&masterLabel,&master,&held,&comp,&match,&outputLabel,
              &equalizer.sharedOutput(),&advanced,&pre,&post,&pending,&range,&focused,&fold,&collapse,&graph,
              &regionLabel,&mixLabel,&regionMix,&qualityLabel,&model,
@@ -203,6 +203,14 @@ public:
         brand.setFont(juce::Font(ui::sansFont(28.f)));
         brand.setColour(juce::Label::textColourId,juce::Colours::white);
         version.setFont(juce::Font(ui::sansFont(13.f)));
+        buildLabel.setComponentID("build-identifier");
+        buildLabel.setText(juce::String(ui::developmentSlot)+" "+wfaw::build::phase+" / "+wfaw::build::revision,silent);
+        buildLabel.setBorderSize(juce::BorderSize<int>(0));
+        held.setComponentID("sat-held");
+        version.setComponentID("header-feedback");
+        buildLabel.setColour(juce::Label::textColourId,juce::Colour(0xfff0d998));
+        buildLabel.setJustificationType(juce::Justification::centredLeft);
+        buildLabel.setInterceptsMouseClicks(false,false);
         masterLabel.setText("Amount",silent);
         mixLabel.setText("Mix",silent);
         outputLabel.setText("Output",silent);
@@ -345,6 +353,7 @@ public:
         setResizeLimits(800,574,1800,1034);
         labButton.setName("Design Lab");
         labButton.fontRole=Key::headerType;
+        labButton.framed=true;
         labButton.onClick = [this]{ setLabOpen(!labOpen); };
         addAndMakeVisible(labButton);
         addChildComponent(lab);
@@ -352,6 +361,7 @@ public:
         lab.apply = [this](const ui::VisualDesign& next){ applyVisualDesign(next, true); };
         auto preferred = ui::VisualDesign{};
         preferred.values[static_cast<std::size_t>(Key::palette)] = int(look.palette);
+        if (ui::developmentSlot[0]) preferred = ui::profile03;
         design = ui::readVisualPreference(ui::designPreferenceFile()).value_or(preferred);
         look.palette = unsigned(design.get(Key::palette));
         lab.showDesign(design);
@@ -396,7 +406,7 @@ public:
         g.setColour(ui::visualContrast(juce::Colour(0xff2b2b2e), style.ratio(Key::separator)));
         g.drawHorizontalLine(style.get(Key::headerHeight)-1,12.f,float(frameRight-12));
         const auto output=equalizer.sharedOutput().getBounds();
-        g.drawVerticalLine(output.getRight()+7,10.f,33.f);
+        g.drawVerticalLine(output.getRight()+7,10.f,float(style.get(Key::headerHeight)-10));
         if (!onEq)
         {
             const auto divider=mixLabel.getX()-5;
@@ -425,8 +435,14 @@ public:
 #endif
         const auto frameWidth = body.getWidth();
         const auto spacing = style.get(Key::controlSpacing);
-        auto head=body.removeFromTop(style.get(Key::headerHeight)).reduced(12,7);
-        brand.setBounds(head.removeFromLeft(89 + (style.get(Key::headerType)>0 || style.get(Key::typeScale)>110 ? 24 : 0)));
+        const bool inlineBuild=frameWidth>=1100;
+        auto head=body.removeFromTop(style.get(Key::headerHeight)).reduced(12,inlineBuild ? 7 : 3);
+        auto brandArea=head.removeFromLeft(112);
+        if (inlineBuild)
+            buildLabel.setBounds(head.removeFromLeft(120));
+        else
+            buildLabel.setBounds(brandArea.removeFromBottom(15));
+        brand.setBounds(brandArea);
         qualityLabel.setBounds(head.removeFromLeft(38));
         auto saturation=head.removeFromRight(63);
         satOff.setBounds(saturation.removeFromLeft(23));
@@ -438,9 +454,10 @@ public:
         head.removeFromRight(15);
         equalizer.sharedOutput().setBounds(head.removeFromRight(75));
         outputLabel.setBounds(head.removeFromRight(53));
-        for(auto* b : {&copy,&paste,&undo,&redo}) b->setBounds(head.removeFromLeft(52 + spacing));
+        const auto actionWidth = std::min(52 + spacing, (head.getWidth()-180)/4);
+        for(auto* b : {&copy,&paste,&undo,&redo}) b->setBounds(head.removeFromLeft(std::max(0,actionWidth)));
 #if WFAW_DESIGN_LAB
-        labButton.setBounds(head.removeFromLeft(92 + spacing));
+        labButton.setBounds(head.removeFromLeft(std::clamp(head.getWidth()-92,88,92+spacing)));
 #endif
         version.setBounds(head);
         eq->setBounds(body);
@@ -456,18 +473,19 @@ public:
         masterLabel.setBounds(toolbar.removeFromRight(67));
         toolbar.removeFromRight(10 + spacing);
         match.setBounds(toolbar.removeFromRight(54));
-        held.setBounds(toolbar.removeFromRight(171));
-        comp.setBounds(toolbar.removeFromRight(154 + spacing));
+        comp.setBounds(toolbar.removeFromLeft(162 + spacing));
+        held.setBounds(toolbar);
+        held.setJustificationType(juce::Justification::centred);
 
         const auto contextHeight = 28 + spacing;
         auto context=panel.removeFromTop(contextHeight);
         advanced.setBounds(context.removeFromRight(78));
-        const auto contextWidth = 403 + 3*spacing;
+        const auto contextWidth = 439 + 3*spacing;
         auto center=context.withSizeKeepingCentre(contextWidth,contextHeight-2).withX((frameWidth-contextWidth)/2);
-        regionLabel.setBounds(center.removeFromLeft(44));
+        regionLabel.setBounds(center.removeFromLeft(56));
         for (auto& b:modelsRow) b.setBounds(center.removeFromLeft(61+spacing).reduced(1,2));
         center.removeFromLeft(8);
-        mixLabel.setBounds(center.removeFromLeft(31));
+        mixLabel.setBounds(center.removeFromLeft(41));
         regionMix.setBounds(center);
         master.updateVisualFont();
         regionMix.updateVisualFont();
@@ -500,11 +518,14 @@ public:
             for (unsigned i=1;i<=8;++i) if (strips[i].isVisible()) ++count;
             const auto fraction = style.get(Key::globalWidth);
             const auto globalWeight = 8.f*float(fraction)/float(100-fraction);
-            const auto globalWidth = folded
-                ? std::max(140,juce::roundToInt(float(bottom.getWidth())*globalWeight/(float(count)+globalWeight)))
+            const auto requestedWidth = folded
+                ? juce::roundToInt(float(bottom.getWidth())*globalWeight/(float(count)+globalWeight))
                 : bottom.getWidth()*fraction/100;
-            strips[0].setBounds(bottom.removeFromRight(std::min(globalWidth, bottom.getWidth()-26)).withTrimmedLeft(4));
-            fold.setBounds(bottom.removeFromRight(22).withSizeKeepingCentre(22,34));
+            const auto minimumGlobal=style.get(Key::typeScale)>115 ? 188 : 170;
+            const auto availableGlobal=std::max(0,bottom.getWidth()-22-int(count)*62);
+            const auto globalWidth=std::min(std::max(minimumGlobal,requestedWidth),availableGlobal);
+            strips[0].setBounds(bottom.removeFromRight(globalWidth).withTrimmedLeft(4));
+            fold.setBounds(bottom.removeFromRight(22).removeFromTop(25));
             for (unsigned i=1;i<=8;++i)
                 if (strips[i].isVisible())
                 {
@@ -513,22 +534,35 @@ public:
                 }
         }
         graph.setBounds(panel);
-        focused.setBounds(panel.getX()+121,panel.getY()+3,63,20);
-        range.setBounds(panel.getX()+185,panel.getY()+3,40,20);
+        focused.setBounds(panel.getX()+146,panel.getY()+3,78,20);
+        range.setBounds(panel.getX()+225,panel.getY()+3,45,20);
         focused.toFront(false);
         range.toFront(false);
 #if WFAW_DESIGN_LAB
         if (labOpen) lab.toFront(false);
 #endif
-        brand.setFont(ui::visualFont(*this,28.f,Key::headerType,juce::Font::bold,float(brand.getHeight()-2)));
-        for (auto* label : {&outputLabel,&qualityLabel})
-            label->setFont(ui::visualFont(*this,14.f,Key::headerType,juce::Font::bold,float(label->getHeight()-2)));
-        for (auto* label : {&held,&masterLabel,&pending,&mixLabel,&regionLabel})
-            label->setFont(ui::visualFont(*this,14.f,label==&mixLabel || label==&regionLabel
-                           ? Key::contextType : Key::toolbarType,juce::Font::bold,float(label->getHeight()-2)));
+        auto brandFont=ui::visualFont(*this,28.f,Key::headerType,juce::Font::bold,float(brand.getHeight()-2));
+        brandFont.setHeight(std::clamp(brandFont.getHeight(),8.f,float(std::max(8,brand.getHeight()-2))));
+        brand.setFont(ui::fitVisualText(brandFont,brand.getText(),brand.getWidth()-12));
+        buildLabel.setFont(ui::fitVisualText(juce::Font(ui::sansFont(13.f)),buildLabel.getText(),buildLabel.getWidth()-2));
+        pending.setFont(ui::visualFont(*this,14.f,Key::toolbarType,juce::Font::bold,float(pending.getHeight()-2)));
+        updateReadouts();
     }
 
 private:
+    void updateReadouts()
+    {
+        const auto font=ui::visualFont(*this,14.f,Key::toolbarType,juce::Font::bold,18.f);
+        held.setFont(ui::fitVisualText(font,held.getText(),held.getWidth()-12));
+        for (auto* label : {&outputLabel,&qualityLabel,&masterLabel,&mixLabel,&regionLabel})
+        {
+            const auto role=label==&outputLabel || label==&qualityLabel ? Key::headerType
+                          : label==&masterLabel ? Key::toolbarType : Key::contextType;
+            label->setFont(ui::fitVisualText(ui::visualFont(*this,14.f,role,juce::Font::bold,20.f),
+                                            label->getText(),label->getWidth()-12));
+        }
+    }
+
     void setupAdvanced()
     {
         model.setName("Historical models");
@@ -595,6 +629,7 @@ private:
         eqOff.colour(sectionColour(!prefs.eqBypass)); eqTab.colour(sectionColour(!prefs.eqBypass));
         satOff.colour(sectionColour(!s.neutral)); satTab.colour(sectionColour(!s.neutral));
         const auto live=active.load();
+        const bool qualityChanged=qualityLabel.getText()!=factors[live].getButtonText();
         qualityLabel.setText(factors[live].getButtonText(),silent);
         comp.setToggleState(s.compensation,silent);
         if (!master.isMouseButtonDown()) master.setValue(s.masterMix*.1,silent);
@@ -608,6 +643,7 @@ private:
         else if (s.compensation && !s.neutral && s.masterMix<1000)
             gain+="   /   "+juce::String(s.appliedDb(prefs.held),2)+" dB applied";
         if (port.overload()) gain+="   Peak!";
+        const bool gainChanged=held.getText()!=gain;
         held.setText(gain,silent);
         const bool open=!onEq && advanced.getToggleState();
         for (auto* c : std::initializer_list<juce::Component*>{&bulk,&preset,&details,&info,&architecture,&mapping,&pending,&model})
@@ -635,7 +671,11 @@ private:
             swatches[j].setToggleState(j==look.palette,silent);
         }
         pending.setText(live==s.level ? "Oversampling" : factors[s.level].getButtonText()+" requested  /  "+factors[live].getButtonText()+" effective",silent);
-        if (onEq) return;
+        if (onEq)
+        {
+            if (qualityChanged || gainChanged) updateReadouts();
+            return;
+        }
 
         if (open)
         {
@@ -669,10 +709,14 @@ private:
         graph.appearance(look.palette,full);
         graph.update(s,selected,owner.getSampleRate());
         const auto colour=palette.ink(r.model);
-        regionLabel.setText(selected ? juce::String(selected).paddedLeft('0',2) : "Global",silent);
-        for (auto* label : {&regionLabel,&mixLabel}) label->setColour(juce::Label::textColourId,colour);
+        const auto name=selected ? juce::String(selected).paddedLeft('0',2) : juce::String("Global");
+        const bool regionChanged=regionLabel.getText()!=name;
+        regionLabel.setText(name,silent);
+        if (qualityChanged || gainChanged || regionChanged) updateReadouts();
+        const auto textInk=ui::visualTextInk(colour,5.5);
+        for (auto* label : {&regionLabel,&mixLabel}) label->setColour(juce::Label::textColourId,textInk);
         regionMix.setColour(juce::Slider::trackColourId,colour);
-        regionMix.setColour(juce::Slider::textBoxTextColourId,colour);
+        regionMix.setColour(juce::Slider::textBoxTextColourId,textInk);
         if (!regionMix.isMouseButtonDown()) regionMix.setValue(100.*r.mix,silent);
         if (layoutMask!=visibility)
         {

@@ -9,9 +9,9 @@ else()
 endif()
 
 function(wfaw_configure_phase7c_build_info)
-    set(WFAW_PHASE "7D.4")
-    set(WFAW_MILESTONE "Native Design Lab and Unified Visual System")
-    set(WFAW_FEATURES "Versioned cosmetic profiles and shared development-only visual controls for EQ and saturation.")
+    set(WFAW_PHASE "7D.5")
+    set(WFAW_MILESTONE "Unified Interface Refinement")
+    set(WFAW_FEATURES "Profile 03, readable EQ and saturation controls, node hover feedback, aligned Global controls and identified development slots.")
     configure_file("${PROJECT_SOURCE_DIR}/cmake/BuildInfo.h.in"
         "${PROJECT_BINARY_DIR}/generated/phase7c/BuildInfo.h" @ONLY)
     message(STATUS "WfaW diagnostic Phase ${WFAW_PHASE} · ${WFAW_BUILD_REVISION} · ${WFAW_BUILD_DATE} UTC")

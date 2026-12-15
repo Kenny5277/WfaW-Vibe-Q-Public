@@ -78,6 +78,24 @@ struct VisualDesign
 };
 
 inline constexpr VisualDesign baselineDesign{};
+#if WFAW_SLOT_A
+inline constexpr char developmentSlot[] = "A";
+#elif WFAW_SLOT_B
+inline constexpr char developmentSlot[] = "B";
+#else
+inline constexpr char developmentSlot[] = "";
+#endif
+
+inline constexpr VisualDesign profile03 = []
+{
+    VisualDesign result;
+    // Version 1 field order. The linked test independently imports the named JSON values.
+    result.values = {0, 1, 130, 2, 2, 3, -2, 1, -2,
+                     57, 38, 16, 0, 2, 3, 16, 0,
+                     93, 17, 15, 6, 129,
+                     -8, 158, 60, 88, 83, 190, 3, 2, 61, 130, 7, 1};
+    return result;
+}();
 #if WFAW_DESIGN_LAB
 struct VisualDesignHost
 {
@@ -123,6 +141,17 @@ inline juce::Font visualFont(const juce::Component& component, float size, Visua
                                       weight == 1 ? juce::Font::plain : weight == 2 ? juce::Font::bold : style));
 }
 
+// Measure the actual face and weight, including when Windows substitutes a font.
+inline juce::Font fitVisualText(juce::Font font, const juce::String& text, int width)
+{
+    juce::GlyphArrangement glyphs;
+    glyphs.addLineOfText(font,text,0.f,0.f);
+    const auto measured = glyphs.getBoundingBox(0,-1,true).getWidth();
+    if (width > 0 && measured > float(width))
+        font.setHorizontalScale(float(width)/measured);
+    return font;
+}
+
 inline juce::Colour visualShade(juce::Colour base, int offset)
 {
     const auto shift = [offset](int channel) { return std::uint8_t(std::clamp(channel + offset, 0, 255)); };
@@ -133,6 +162,42 @@ inline juce::Colour visualContrast(juce::Colour base, float contrast)
 {
     const auto multiply = [contrast](int channel) { return std::uint8_t(std::clamp(juce::roundToInt(float(channel)*contrast), 0, 255)); };
     return juce::Colour(multiply(base.getRed()), multiply(base.getGreen()), multiply(base.getBlue()), base.getAlpha());
+}
+
+// Text luminance is independent of graph, swatch and fill colours.
+inline double visualLuminance(juce::Colour ink)
+{
+    const auto linear = [](int channel)
+    {
+        const double s = double(channel) / 255.0;
+        return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(ink.getRed()) + 0.7152 * linear(ink.getGreen())
+         + 0.0722 * linear(ink.getBlue());
+}
+
+inline double visualTextContrast(juce::Colour a, juce::Colour b)
+{
+    const auto la = visualLuminance(a), lb = visualLuminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+inline juce::Colour visualTextInk(juce::Colour ink, double minimum = 4.5)
+{
+    const auto background = juce::Colour(0xff303034);
+    ink = ink.withAlpha(1.f);
+    if (visualLuminance(ink) >= visualLuminance(background)
+        && visualTextContrast(ink, background) >= minimum) return ink;
+    float low = 0.f, high = 1.f;
+    for (int i = 0; i < 10; ++i)
+    {
+        const auto middle = (low + high) * .5f;
+        const auto candidate = ink.interpolatedWith(juce::Colours::white, middle);
+        if (visualLuminance(candidate) >= visualLuminance(background)
+            && visualTextContrast(candidate, background) >= minimum) high = middle;
+        else low = middle;
+    }
+    return ink.interpolatedWith(juce::Colours::white, high);
 }
 
 inline juce::Colour visualRing(const VisualDesign& style, juce::Colour ink)
@@ -180,6 +245,9 @@ public:
         }
         g.setColour(juce::Colour(isEnabled() ? 0xffefeff1 : 0xff78787f));
         g.setFont(visualFont(*this, 15.f, VisualKey::toolbarType, juce::Font::plain, getHeight()-2.f));
+       #if WFAW_SATURATION_CANDIDATES
+        g.setFont(fitVisualText(g.getCurrentFont(),getButtonText(),int(bounds.getWidth())-3));
+       #endif
         g.drawFittedText(getButtonText(), bounds.reduced(1.f, 0.f).toNearestInt(), juce::Justification::centredLeft, 1, .6f);
     }
 };

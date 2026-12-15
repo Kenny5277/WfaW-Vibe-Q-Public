@@ -13,7 +13,7 @@ class Quiet : public juce::TextButton
 public:
     using TextButton::TextButton;
     juce::Colour accent{0xffffffff};
-    bool underline{}, dot{}, square{}, algorithm{}, flat{};
+    bool underline{}, dot{}, square{}, algorithm{}, flat{}, framed{}, muted{};
     int caret{};
     ui::VisualKey fontRole{ui::VisualKey::toolbarType};
     void paintButton(juce::Graphics& g,bool over,bool pressed) override
@@ -22,7 +22,15 @@ public:
         const auto& style = ui::visualDesign(*this);
         using Key = ui::VisualKey;
         const bool active=getToggleState();
-        if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && !square && active))
+        if (framed && !over && !pressed && !active)
+        {
+            g.setColour(juce::Colour(0xff202024));
+            g.fillRoundedRectangle(rect.reduced(1),5);
+            g.setColour(juce::Colour(0xff45454b));
+            g.drawRoundedRectangle(rect.reduced(1),5,1.f);
+        }
+        if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && !square && active)
+            || (framed && active))
         {
             g.setColour(algorithm && active ? accent.withAlpha(.14f) : juce::Colour(pressed ? 0xff404045 : 0xff252529));
             g.fillRoundedRectangle(rect.reduced(1),5);
@@ -58,13 +66,16 @@ public:
                 path.lineTo(centre.x+(2*direction)*scale,centre.y);
                 path.lineTo(centre.x-(2*direction)*scale,centre.y+(4)*scale);
             }
-            g.strokePath(path,juce::PathStrokeType(1.f));
+            g.strokePath(path,juce::PathStrokeType(1.5f,juce::PathStrokeType::curved,juce::PathStrokeType::rounded));
             return;
         }
-        if (algorithm) g.setColour(active ? accent : accent.withAlpha(.59f));
+        if (algorithm)
+            g.setColour(muted ? accent : ui::visualTextInk(
+                active ? accent : accent.interpolatedWith(juce::Colour(0xff77777c),.25f), active ? 5.5 : 4.5));
         if (flat && !dot) g.setColour(accent);
         g.setFont(ui::visualFont(*this,15.5f,fontRole,juce::Font::bold,float(getHeight()-2)));
 #if WFAW_DESIGN_LAB
+        g.setFont(ui::fitVisualText(g.getCurrentFont(),getButtonText(),getWidth()-3));
         g.drawFittedText(getButtonText(),getLocalBounds().reduced(1,0),juce::Justification::centred,1,.55f);
 #else
         g.drawText(getButtonText(),getLocalBounds(),juce::Justification::centred,true);
@@ -130,7 +141,7 @@ public:
                 label->setFont(juce::Font(juce::FontOptions(15.f)));
         }
         else if (auto* label=text.getComponent())
-            label->setFont(ui::visualFont(slider,15.f,role,juce::Font::plain,18.f));
+            label->setFont(ui::fitVisualText(ui::visualFont(slider,15.f,role,juce::Font::plain,18.f),"100%",39));
     }
 
 private:
@@ -147,7 +158,7 @@ public:
     {
         setLookAndFeel(&look);
         setSliderStyle(juce::Slider::LinearHorizontal);
-        setTextBoxStyle(inlineValue ? juce::Slider::TextBoxRight : juce::Slider::NoTextBox,true,43,20);
+        setTextBoxStyle(inlineValue ? juce::Slider::TextBoxRight : juce::Slider::NoTextBox,true,51,20);
         setColour(juce::Slider::textBoxOutlineColourId,juce::Colours::transparentBlack);
         setColour(juce::Slider::textBoxBackgroundColourId,juce::Colours::transparentBlack);
         textFromValueFunction=[](double value){return juce::String(juce::roundToInt(value))+"%";};
@@ -249,16 +260,18 @@ public:
             repaint();
         }
         const auto label=r.enabled ? ink : juce::Colour(0xff77777c);
+        const auto textInk=r.enabled ? ui::visualTextInk(ink,5.5) : label;
         enable.colour(ink);
-        number.colour(label);
-        route.colour(label);
+        number.colour(textInk);
+        route.colour(textInk);
         number.flat=route.flat=true;
-        for (auto* field : {&hz,&drive,&q}) field->setAccent(label);
+        for (auto* field : {&hz,&drive,&q}) field->setAccent(textInk);
         mix.setColour(juce::Slider::trackColourId,label);
-        percent.setColour(juce::Label::textColourId,label);
+        percent.setColour(juce::Label::textColourId,textInk);
         for (unsigned i=0;i<swatches.size();++i)
         {
             swatches[i].square=slot!=0;
+            swatches[i].muted=!r.enabled;
             swatches[i].colour(r.enabled ? palette.ink(musicalModels[i]) : juce::Colour(0xff67676a));
             swatches[i].setToggleState(r.model==musicalModels[i],juce::dontSendNotification);
         }
@@ -280,7 +293,7 @@ public:
         const auto padding = style.get(Key::padding);
         const auto sidePadding = index ? std::min(3+padding,std::max(2,(getWidth()-56)/2)) : 3+padding;
         auto body = getLocalBounds().reduced(sidePadding,2+padding);
-        if (!index) body = body.reduced(style.get(Key::globalGap),0);
+        if (!index) body = body.reduced(std::min(style.get(Key::globalGap),std::max(0,(body.getWidth()-150)/2)),0);
         auto head = body.removeFromTop(21);
         const auto numberArea = index ? head.withTrimmedRight(18) : head;
         const auto label = numberArea.withSizeKeepingCentre(std::min(numberArea.getWidth(),index ? 39 : 74),21);
@@ -288,7 +301,7 @@ public:
         number.setBounds(label.withTrimmedLeft(19));
         route.setVisible(index!=0);
         route.setBounds(head.removeFromRight(18));
-        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 146),21);
+        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 198),21);
         for (int i=0;i<3;++i) swatches[std::size_t(i)].setBounds(modelRow.removeFromLeft(modelRow.getWidth()/(3-i)));
         hz.setVisible(index!=0); q.setVisible(index!=0);
         const auto row = ui::visualPanelRow(style);
@@ -297,7 +310,7 @@ public:
         hz.setBounds(body.removeFromTop(row));
         drive.setBounds(body.removeFromTop(row));
         q.setBounds(body.removeFromTop(row));
-        mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::max(0,std::min(body.getWidth()-8,index ? 135 : 156)),14));
+        mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::max(0,std::min(body.getWidth()-8,index ? 135 : 200)),14));
         percent.setBounds(body.removeFromTop(18));
         percent.setFont(ui::visualFont(*this,15.f,Key::valueType,juce::Font::bold,17.f));
         for (auto* field : {&hz,&drive,&q}) field->updateVisualFont();

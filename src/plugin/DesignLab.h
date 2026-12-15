@@ -51,7 +51,7 @@ inline juce::File designPreferenceFile()
 {
     if (visualPreferenceOverride() != juce::File{}) return visualPreferenceOverride();
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("WfaW/Vibe Q/Design Lab/visual-v1.json");
+        .getChildFile("WfaW/Vibe Q/Design Lab").getChildFile(developmentSlot).getChildFile("visual-v1.json");
 }
 
 inline std::optional<VisualDesign> readVisualPreference(const juce::File& file)
@@ -100,7 +100,8 @@ public:
             if (apply) apply(baselineDesign);
             report("Restored 7D.3 visual defaults");
         };
-        for (auto* button : {&close, &copy, &paste, &reset}) addAndMakeVisible(*button);
+        addAndMakeVisible(close);
+        for (auto* button : {&copy, &paste, &reset}) addAndMakeVisible(*button);
         status.setFont(juce::Font(juce::FontOptions(14.f)));
         status.setColour(juce::Label::textColourId, juce::Colour(0xffbebec8));
         addAndMakeVisible(status);
@@ -227,7 +228,25 @@ private:
     juce::Viewport viewport;
     std::array<Row, visualFields.size()> controls;
     juce::Label title, status;
-    juce::TextButton close{"×"}, copy{"Copy Design Settings"}, paste{"Import Design Settings"},
+    class CloseButton final : public juce::TextButton
+    {
+    public:
+        CloseButton() : juce::TextButton("Close") {}
+        void paintButton(juce::Graphics& g, bool hover, bool pressed) override
+        {
+            if (hover || pressed || hasKeyboardFocus(false))
+            {
+                g.setColour(juce::Colour(pressed ? 0xff404045 : 0xff303036));
+                g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(2.f), 4.f);
+            }
+            const auto c = getLocalBounds().toFloat().getCentre();
+            g.setColour(juce::Colours::white);
+            g.drawLine(c.x-4.f,c.y-4.f,c.x+4.f,c.y+4.f,1.5f);
+            g.drawLine(c.x+4.f,c.y-4.f,c.x-4.f,c.y+4.f,1.5f);
+        }
+    };
+    CloseButton close;
+    juce::TextButton copy{"Copy Design Settings"}, paste{"Import Design Settings"},
                      reset{"Reset to 7D.3 Defaults"};
 };
 }

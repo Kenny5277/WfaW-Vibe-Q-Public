@@ -4,6 +4,10 @@
  #include "RegionGraph.h"
  #include "SaturationStrip.h"
  #include "DesignLab.h"
+ #if WFAW_DESIGN_LAB
+  #include "ParameterMapping.h"
+  #include "EqEditor.h"
+ #endif
  #include <complex>
 #endif
 #include <chrono>
@@ -33,6 +37,17 @@ void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer)
 
 namespace {
 using namespace wfaw::saturation_diagnostic;
+struct EditorCloser
+{
+    juce::AudioProcessor* processor;
+    void operator()(juce::AudioProcessorEditor* editor) const
+    {
+        processor->editorBeingDeleted(editor);
+        delete editor;
+    }
+};
+using OwnedEditor = std::unique_ptr<juce::AudioProcessorEditor, EditorCloser>;
+
 constexpr auto phase8Bytes = wfaw::state8::size;
 
 bool configure(juce::AudioProcessor& plugin, const Preferences& desired)
@@ -321,6 +336,167 @@ juce::Component* findVisualControl(juce::Component& parent, const juce::String& 
 }
 
 #if WFAW_DESIGN_LAB
+bool refinementChecks()
+{
+    using namespace wfaw::ui;
+    const auto fail=[](int line){ std::cerr<<"Refinement test line "<<line<<'\n'; return false; };
+    juce::TemporaryFile profile(juce::String(".json"));
+    juce::ScopedValueSetter<juce::File> isolate(visualPreferenceOverride(),profile.getFile());
+    std::unique_ptr<juce::AudioProcessor> processor(createPluginFilter());
+    Preferences prefs;
+    for (auto& region : prefs.settings.regions) region.enabled=false;
+    if (!configure(*processor,prefs)) return fail(__LINE__);
+    const auto set=[&](const juce::String& id,float value)
+    {
+        for (auto* entry : processor->getParameters())
+            if (auto* param=dynamic_cast<juce::RangedAudioParameter*>(entry); param && param->getParameterID()==id)
+            {
+                param->setValueNotifyingHost(param->convertTo0to1(value));
+                return true;
+            }
+        return false;
+    };
+    for (const auto* band : {"band.01.","band.02."})
+    {
+        const juce::String prefix(band);
+        if (!set(prefix+"present",1) || !set(prefix+"dynamicEnabled",1)
+            || !set(prefix+"frequencyHz",1000) || !set(prefix+"gainDb",0)) return fail(__LINE__);
+    }
+    if (!set("global.autoGain",1) || !set("band.01.shape",0) || !set("band.01.enabled",0) || !set("band.02.shape",3)) return fail(__LINE__);
+    OwnedEditor editor(processor->createEditorAndMakeActive(),EditorCloser{processor.get()});
+    if (!editor) return fail(__LINE__);
+    EqEditor* eq{};
+    for (auto* child : editor->getChildren())
+        if (auto* embedded=dynamic_cast<EqEditor*>(child)) eq=embedded;
+    auto* graph=dynamic_cast<RegionGraph*>(findVisualControl(*editor,"Saturation regions"));
+    auto* lab=dynamic_cast<DesignLab*>(findVisualControl(*editor,"Native Design Lab"));
+    auto* global=dynamic_cast<Strip*>(findVisualControl(*editor,"Global"));
+    auto* held=dynamic_cast<juce::Label*>(editor->findChildWithID("sat-held"));
+    auto* badge=dynamic_cast<juce::Label*>(editor->findChildWithID("build-identifier"));
+    auto* feedback=editor->findChildWithID("header-feedback");
+    if (!eq || !graph || !lab || !lab->apply || !global || !held || !feedback || !badge ||
+        !badge->getText().contains(wfaw::build::revision) || !badge->getText().contains(wfaw::build::phase)
+        || (developmentSlot[0] && !badge->getText().startsWith(developmentSlot))) return fail(__LINE__);
+    const auto click=[&](const char* name)
+    {
+        auto* button=dynamic_cast<juce::Button*>(findVisualControl(*editor,name));
+        if (!button || !button->onClick) return false;
+        button->onClick();
+        return true;
+    };
+    const auto event=[](juce::Component& target,juce::Point<float> p,int flags=0)
+    {
+        const auto now=juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(),p,juce::ModifierKeys(flags),
+            0.f,0.f,0.f,0.f,0.f,&target,&target,now,p,now,1,false);
+    };
+    // Two coincident SAT nodes prefer the current slot. Disabled non-current nodes are excluded.
+    auto overlap=prefs.settings;
+    overlap.regions[1].enabled=true;
+    overlap.regions[2]=overlap.regions[1];
+    graph->update(overlap,2,48000.);
+    const auto p=graph->centre(2);
+    graph->mouseEnter(event(*graph,p));
+    if (graph->hoverNode()!=2) return fail(__LINE__);
+    graph->mouseExit(event(*graph,p));
+    if (graph->hoverNode()) return fail(__LINE__);
+    overlap.regions[2].frequency=15000;
+    graph->update(overlap,2,48000.);
+    graph->mouseMove(event(*graph,p.translated(16.5f,0.f)));
+    if (graph->hoverNode()) return fail(__LINE__);
+    graph->mouseMove(event(*graph,p.translated(15.5f,0.f)));
+    if (graph->hoverNode()!=1) return fail(__LINE__);
+    overlap.regions[1].enabled=false;
+    graph->update(overlap,2,48000.);
+    if (graph->hoverNode()) return fail(__LINE__);
+    graph->update(overlap,1,48000.);
+    if (graph->hoverNode()!=1) return fail(__LINE__);
+    graph->mouseDown(event(*graph,p,juce::ModifierKeys::leftButtonModifier));
+    if (graph->hoverNode()) return fail(__LINE__);
+    graph->mouseUp(event(*graph,p));
+    if (!graph->hoverNode() || !click("EQ page") || graph->hoverNode()) return fail(__LINE__);
+    const auto point=eq->nodeCentre(0);
+    eq->mouseEnter(event(*eq,point));
+    if (eq->hoverNode()!=0u) return fail(__LINE__);
+    eq->mouseExit(event(*eq,point));
+    if (eq->hoverNode()) return fail(__LINE__);
+    eq->mouseEnter(event(*eq,point.translated(13.5f,0.f)));
+    if (eq->hoverNode()) return fail(__LINE__);
+    eq->mouseEnter(event(*eq,point.translated(12.5f,0.f)));
+    if (eq->hoverNode()!=0u) return fail(__LINE__);
+    eq->mouseDown(event(*eq,point,juce::ModifierKeys::leftButtonModifier));
+    if (eq->hoverNode()) return fail(__LINE__);
+    eq->mouseUp(event(*eq,point));
+    eq->mouseEnter(event(*eq,point));
+    if (!click("Saturation page") || eq->hoverNode()) return fail(__LINE__);
+
+    std::array<Strip*,8> regions{};
+    for (unsigned i=0;i<8;++i)
+    {
+        regions[i]=dynamic_cast<Strip*>(findVisualControl(*editor,"Region "+juce::String(i+1)));
+        if (!regions[i] || !regions[i]->enable.onClick) return fail(__LINE__);
+    }
+    auto extreme=profile03;
+    for (std::size_t i=0;i<visualFields.size();++i) extreme.values[i]=visualFields[i].maximum;
+    for (const auto& design : {profile03,extreme})
+    {
+        lab->apply(design);
+        for (const bool show : {false,true})
+        {
+            if (lab->isVisible()!=show && !click("Design Lab")) return fail(__LINE__);
+            for (const auto size : {juce::Point{800,574},juce::Point{960,663},juce::Point{1260,663},juce::Point{1800,1034}})
+            {
+                editor->setSize(size.x,size.y);
+                if (badge->getWidth()<100 || feedback->getWidth()<90 || held->getWidth()<200 ||
+                    !held->getText().startsWith("Held ") || !click("EQ page")) return fail(__LINE__);
+                const auto* status=dynamic_cast<juce::Label*>(eq->findChildWithID("auto-gain-status"));
+                const auto* ms=dynamic_cast<juce::Button*>(eq->findChildWithID("response-view-2"));
+                if (!status || status->getText().isEmpty() || !ms || ms->getButtonText()!="M/S") return fail(__LINE__);
+                const auto fits=[](const juce::Label& label)
+                {
+                    juce::GlyphArrangement glyphs;
+                    glyphs.addLineOfText(label.getFont(),label.getText(),0.f,0.f);
+                    return glyphs.getBoundingBox(0,-1,true).getWidth()<=float(label.getWidth()-8);
+                };
+                if (!fits(*status) || !fits(*held)) return fail(__LINE__);
+                for (const auto* suffix : {"01","02"})
+                {
+                    const auto id=juce::String(suffix);
+                    auto* dyn=dynamic_cast<juce::Button*>(eq->findChildWithID("overview-dynamics-"+id));
+                    const auto* slot=eq->findChildWithID("slot-"+id);
+                    const auto* placement=eq->findChildWithID("overview-placement-"+id);
+                    if (!dyn || !slot || !placement || !dyn->isVisible() || dyn->getButtonText()!="DYN" ||
+                        dyn->getWidth()<30 || slot->getRight()>dyn->getX() || dyn->getBounds().intersects(placement->getBounds()))
+                        return fail(__LINE__);
+                }
+                if (!click("Saturation page") || !click("Fold inactive regions")) return fail(__LINE__);
+                for (const unsigned count : {0u,1u,3u,8u})
+                {
+                    for (unsigned i=0;i<8;++i)
+                        if (regions[i]->active!=(i<count)) regions[i]->enable.onClick();
+                    if (!global->isVisible() || global->mix.getWidth()>200 || global->getWidth()<160 ||
+                        !editor->getLocalBounds().contains(global->getBounds())) return fail(__LINE__);
+                    for (unsigned j=0;j<3;++j)
+                        if (global->swatches[j].getButtonText()!=musicalNames[j] || global->swatches[j].getWidth()<48)
+                            return fail(__LINE__);
+                    for (unsigned i=0;i<8;++i)
+                    {
+                        const auto* r=regions[i];
+                        if (r->isVisible()!=(i<count)) return fail(__LINE__);
+                        if (i<count && (r->getWidth()<60 || r->getRight()>global->getX() ||
+                            r->drive.getY()!=global->drive.getY() || r->mix.getY()!=global->mix.getY() ||
+                            r->percent.getY()!=global->percent.getY())) return fail(__LINE__);
+                    }
+                }
+                if (!click("Fold inactive regions") || !click("Collapse saturation panels") || global->isVisible()
+                    || !click("Collapse saturation panels") || !global->isVisible()) return fail(__LINE__);
+            }
+        }
+        if (!click("Design Lab")) return fail(__LINE__);
+    }
+    return true;
+}
+
 bool designLabChecks()
 {
     using namespace wfaw::ui;
@@ -328,15 +504,62 @@ bool designLabChecks()
     juce::TemporaryFile temporary(juce::String(".json"));
     juce::ScopedValueSetter<juce::File> useTemporary(visualPreferenceOverride(), temporary.getFile());
     auto plugin = std::unique_ptr<juce::AudioProcessor>(createPluginFilter());
-    const auto closeEditor = [processor = plugin.get()](juce::AudioProcessorEditor* editor)
-    {
-        processor->editorBeingDeleted(editor);
-        delete editor;
-    };
-    std::unique_ptr<juce::AudioProcessorEditor, decltype(closeEditor)> editor(
-        plugin->createEditorAndMakeActive(), closeEditor);
+    OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor) return fail(__LINE__);
+    // All six palettes: test actual rounded JUCE Colours, not ideal floats.
+    for (const auto& palette : palettes)
+        for (const auto model : musicalModels)
+        {
+            const auto ink=palette.ink(model);
+            const auto readable=visualTextInk(ink,5.5);
+            const auto alternative=visualTextInk(ink.interpolatedWith(juce::Colour(0xff77777c),.25f));
+            if (visualTextContrast(readable,juce::Colour(0xff303034)) < 5.5 ||
+                visualTextContrast(alternative,juce::Colour(0xff303034)) < 4.5)
+                return fail(__LINE__);
+        }
     const auto original = visualDesign(*editor);
+    const auto expectedProfile=importVisualDesign(R"json({
+  "format": "wfaw-vibe-q-design",
+  "version": 1,
+  "visual": {
+    "face": 0,
+    "weight": 1,
+    "typeScale": 130,
+    "headerType": 2,
+    "toolbarType": 2,
+    "contextType": 3,
+    "panelType": -2,
+    "valueType": 1,
+    "axisType": -2,
+    "headerHeight": 57,
+    "toolbarHeight": 38,
+    "panelHeight": 16,
+    "padding": 0,
+    "lineSpacing": 2,
+    "controlSpacing": 3,
+    "globalWidth": 16,
+    "graphGap": 0,
+    "dot": 93,
+    "checkbox": 17,
+    "swatch": 15,
+    "slider": 6,
+    "caret": 129,
+    "background": -8,
+    "separator": 158,
+    "highlight": 60,
+    "grid": 88,
+    "node": 83,
+    "ring": 190,
+    "ringGap": 3,
+    "ringInk": 2,
+    "cloud": 61,
+    "ribbon": 130,
+    "globalGap": 7,
+    "palette": 1
+  }
+})json");
+    if (!expectedProfile || *expectedProfile!=profile03 ||
+        original!=(developmentSlot[0] ? profile03 : baselineDesign)) return fail(__LINE__);
     const auto encoded = exportVisualDesign(original);
     if (importVisualDesign(encoded) != original || importVisualDesign("{}")) return fail(__LINE__);
     auto object = juce::JSON::parse(encoded);
@@ -356,6 +579,8 @@ bool designLabChecks()
     auto* satPage=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Saturation page"));
     auto* open=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Design Lab"));
     if (!lab || !graph || !typography || !header || !eqPage || !satPage || !open || lab->isVisible()) return fail(__LINE__);
+    if (!lab->apply) return fail(__LINE__);
+    lab->apply(baselineDesign);
     const auto baselineGraph=graph->getBounds();
     open->onClick();
     editor->setSize(800,574);
@@ -382,9 +607,23 @@ bool designLabChecks()
     eqPage->onClick();
     if (graph->isVisible() || !lab->isVisible()) return fail(__LINE__);
     const auto shared=visualDesign(*editor);
-    const auto* eq = editor->getChildComponent(0);
+    EqEditor* eq{};
+    for (auto* child : editor->getChildren())
+        if (auto* embedded=dynamic_cast<EqEditor*>(child)) eq=embedded;
     if (!eq || !eq->isVisible() || visualDesign(*eq)!=shared ||
         eq->getY()!=shared.get(VisualKey::headerHeight)) return fail(__LINE__);
+    const auto* ms=eq->findChildWithID("response-view-2");
+    const auto* range30=eq->findChildWithID("graph-gain-range-30");
+    const auto* automatic=eq->findChildWithID("auto-gain");
+    const auto* autoStatus=eq->findChildWithID("auto-gain-status");
+    const auto* match=eq->findChildWithID("auto-gain-match");
+    const auto* badge=editor->findChildWithID("build-identifier");
+    if (!ms || !range30 || !automatic || !autoStatus || !match || !badge
+        || !badge->isVisible() || badge->getWidth()<80
+        || ms->getWidth()<48 || autoStatus->getWidth()<150
+        || range30->getRight()>automatic->getX()
+        || automatic->getRight()>autoStatus->getX()
+        || autoStatus->getRight()>match->getX()) return fail(__LINE__);
     editor->setSize(1180,680);
     if (lab->getX()!=880 || !editor->getLocalBounds().contains(lab->getBounds())) return fail(__LINE__);
     satPage->onClick();
@@ -421,11 +660,7 @@ bool designLabChecks()
             return stream.openedOk() && juce::PNGImageFormat{}.writeImageToStream(
                 editor->createComponentSnapshot(editor->getLocalBounds()), stream);
         };
-        auto sample=baselineDesign;
-        sample.values[static_cast<std::size_t>(VisualKey::typeScale)]=115;
-        sample.values[static_cast<std::size_t>(VisualKey::cloud)]=32;
-        sample.values[static_cast<std::size_t>(VisualKey::panelHeight)]=12;
-        lab->apply(sample);
+        lab->apply(profile03);
         if (!write(".lab-sat.png")) return fail(__LINE__);
         auto* page=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"EQ page"));
         if (!page) return fail(__LINE__);
@@ -508,10 +743,10 @@ bool diagnosticPresets()
     plugin->getStateInformation(recalled);
     if (recalled != after) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 
-    std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
+    OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 #if WFAW_SATURATION_CANDIDATES
-    if (juce::String(build::phase) != "7D.4" || juce::String(build::milestone) != "Native Design Lab and Unified Visual System")
+    if (juce::String(wfaw::build::phase) != "7D.5" || juce::String(wfaw::build::milestone) != "Unified Interface Refinement")
         return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
     auto expectedSymmetric = presets::make(presets::Id::global8, 4);
@@ -934,6 +1169,18 @@ bool benchmark()
 int main(int argc, char**)
 {
     juce::ScopedJuceInitialiser_GUI gui;
+#if WFAW_SATURATION_CANDIDATES
+    struct TemporaryAppearance
+    {
+        juce::TemporaryFile folder;
+        ~TemporaryAppearance()
+        {
+            for (const auto* key : {"folded.txt","collapsed.txt","palette.txt"})
+                folder.getFile().getChildFile(key).deleteFile();
+        }
+    } appearanceFiles;
+    juce::ScopedValueSetter<juce::File> appearanceScope(wfaw::saturation_diagnostic::Appearance::directoryOverride(),appearanceFiles.folder.getFile());
+#endif
     if (argc == 2)
     {
         std::cout << "bits,branches,factor,frames,mean_us,p95_us,max_us,deadline_misses,state_bytes\n";
@@ -959,7 +1206,10 @@ int main(int argc, char**)
     std::cout<<"7D.2 paired analyzer boundaries and four independent bypass combinations passed in both precisions\n";
 #endif
 #if WFAW_DESIGN_LAB
-    if (!designLabChecks()) return 2;
+    juce::TemporaryFile profileFile(juce::String(".json"));
+    juce::ScopedValueSetter<juce::File> profileScope(wfaw::ui::visualPreferenceOverride(),profileFile.getFile());
+    if (!designLabChecks() || !refinementChecks()) return 2;
+    std::cout<<"Profile 03, node hover, responsive controls and folded Global layout passed\n";
 #endif
     const bool editorPassed=diagnosticPresets();
     if (!editorPassed)
@@ -986,8 +1236,9 @@ int main(int argc, char**)
 #endif
         if (!configure(*plugin, settings)) return 3;
         plugin->prepareToPlay(48000., 127);
-        std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
+        OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
 #if WFAW_SATURATION_CANDIDATES
+        if (!editor) return 3;
         // Actual tap and FFT on a deterministic, harmonically rich synthetic signal.
         RegionGraph* graph{};
         for (auto* child : editor->getChildren())

@@ -180,7 +180,14 @@ public:
     {
         if (accent == next) return;
         accent = next;
-        editor.setColour(juce::TextEditor::textColourId, next);
+       #if WFAW_SATURATION_CANDIDATES
+        const auto maximum=std::max({next.getRed(),next.getGreen(),next.getBlue()});
+        const auto minimum=std::min({next.getRed(),next.getGreen(),next.getBlue()});
+        textAccent=maximum-minimum>=32 ? visualTextInk(next) : next;
+       #else
+        textAccent=next;
+       #endif
+        editor.setColour(juce::TextEditor::textColourId, textAccent);
         repaint();
     }
     double getValue() const noexcept { return value; }
@@ -282,9 +289,10 @@ public:
             g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1), 5.0f);
         }
         if (!isEnabled()) g.setOpacity(0.45f);
-        g.setColour(accent);
+        g.setColour(textAccent);
         g.setFont(visualFont(*this,17.f,fontRole,juce::Font::bold,float(getHeight()-2)));
 #if WFAW_DESIGN_LAB
+        g.setFont(fitVisualText(g.getCurrentFont(),displayText(),getWidth()-5));
         g.drawFittedText(displayText(), getLocalBounds().reduced(2, 0), alignment, 1, .5f);
 #else
         g.drawText(displayText(), getLocalBounds().reduced(2, 0), alignment, true);
@@ -673,6 +681,7 @@ private:
     double gainFloor{-30.};
     Kind kind;
     juce::Colour accent{juce::Colours::white};
+    juce::Colour textAccent{juce::Colours::white};
     InlineEditor editor;
     std::optional<juce::MouseInputSource> source;
     std::optional<Click> lastClick;
@@ -708,12 +717,17 @@ inline void paintBandNode(juce::Graphics& g, juce::Rectangle<float> bounds, juce
         if (placement != Placement::stereo)
         {
             static constexpr std::array letters{"", "L", "R", "M", "S"};
-            const float x = split ? bounds.getCentreX() + (placement == Placement::left ? -4.4f : 4.4f)
+           #if WFAW_SATURATION_CANDIDATES
+            const float scale = bounds.getWidth()/21.f;
+           #else
+            constexpr float scale = 1.f;
+           #endif
+            const float x = split ? bounds.getCentreX() + (placement == Placement::left ? -4.4f : 4.4f)*scale
                                   : bounds.getCentreX();
             g.setColour(juce::Colours::black);
-            g.setFont(sansFont(split ? 12.5f : 15.0f));
+            g.setFont(sansFont((split ? 12.5f : 15.0f)*scale));
             g.drawText(letters[static_cast<std::size_t>(placement)],
-                       juce::Rectangle<float>(split ? 7.0f : 15.0f, 14.0f).withCentre({x, bounds.getCentreY()}),
+                       juce::Rectangle<float>((split ? 7.0f : 15.0f)*scale, 14.0f*scale).withCentre({x, bounds.getCentreY()}),
                        juce::Justification::centred, false);
         }
     }
@@ -896,13 +910,26 @@ public:
         const auto scale = visualDesign(*this).ratio(VisualKey::caret);
         const auto span = 6.f * scale;
         juce::Path arrow;
+       #if WFAW_SATURATION_CANDIDATES
+        const bool chevron = true;
+       #else
+        const bool chevron = horizontalChevron;
+       #endif
         if (direction == Direction::down || direction == Direction::up)
         {
             const auto sign = direction == Direction::down ? 1.0f : -1.0f;
+           #if WFAW_SATURATION_CANDIDATES
+            {
+                arrow.startNewSubPath(center.x - 4.f*scale, center.y - sign*2.f*scale);
+                arrow.lineTo(center.x, center.y + sign*2.f*scale);
+                arrow.lineTo(center.x + 4.f*scale, center.y - sign*2.f*scale);
+            }
+           #else
             arrow.addTriangle(center.x - span, center.y - (sign * 3)*scale,
                               center.x + span, center.y - (sign * 3)*scale, center.x, center.y + (sign * 4)*scale);
+           #endif
         }
-        else if (horizontalChevron)
+        else if (chevron)
         {
             const auto sign = direction == Direction::right ? 1.0f : -1.0f;
             arrow.startNewSubPath(center.x - (sign * 2.5f)*scale, center.y - (4.5f)*scale);
@@ -916,7 +943,7 @@ public:
                               center.x - (sign * 3)*scale, center.y + span, center.x + (sign * 4)*scale, center.y);
         }
         g.setColour(isEnabled() ? juce::Colours::white : juce::Colour(0xff55555b));
-        if (horizontalChevron)
+        if (chevron)
             g.strokePath(arrow, juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         else
             g.fillPath(arrow);
