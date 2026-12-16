@@ -92,8 +92,8 @@ public:
 inline void models(juce::ComboBox& menu)
 {
     const juce::StringArray labels{"Neutral","Tanh","Biased tanh","Loaded plate","Frequency tape",
-                                   "Dynamic tape","High-rate tape","Tape 8","Tape 9"};
-    for (auto id : {8,9,2,1,3,4,5,6,7})
+                                   "Dynamic tape","High-rate tape","Tape 8","Tape 9","RECT","FUZZ"};
+    for (auto id : {8,9,2,10,11,1,3,4,5,6,7})
     {
         if (id==1) menu.addSeparator();
         if (id==3) menu.addSectionHeading("Historical");
@@ -105,8 +105,9 @@ inline void models(juce::ComboBox& menu)
         menu.setColour(id,juce::Colours::transparentBlack);
 }
 
-inline constexpr std::array musicalModels{Model::tape8,Model::tape9,Model::symmetric};
-inline constexpr std::array musicalNames{"Tape 8","Tape 9","Tanh"};
+inline constexpr std::array musicalModels{Model::tape8,Model::tape9,Model::symmetric,Model::rect,Model::fuzz};
+inline constexpr std::array musicalNames{"Tape 8","Tape 9","Tanh","RECT","FUZZ"};
+static_assert(musicalModels.size()==musicalNames.size());
 
 class BarLook final : public juce::LookAndFeel_V4
 {
@@ -170,7 +171,8 @@ class Strip final : public juce::Component
 {
 public:
     Quiet enable,number,route;
-    std::array<Quiet,3> swatches;
+    std::array<Quiet,musicalModels.size()> swatches;
+    juce::ComboBox compact;
     ui::NumericField hz{ui::NumericField::Kind::frequency},drive,q{ui::NumericField::Kind::q};
     MixBar mix;
     juce::Label percent;
@@ -185,6 +187,17 @@ public:
     {
         for (auto* c : std::initializer_list<juce::Component*>{&enable,&number,&route,&hz,&drive,&q,&mix,&percent})
             addAndMakeVisible(*c);
+        models(compact);
+        compact.setName("Global saturation model");
+        compact.onChange=[this]
+        {
+            if (const int id=compact.getSelectedId())
+            {
+                choose(index);
+                edit(index,[id](Region& r){r.model=Model(id-1);});
+            }
+        };
+        addChildComponent(compact);
         enable.dot=true;
         number.fontRole=route.fontRole=ui::VisualKey::panelType;
         enable.setTooltip("Enable or disable processor");
@@ -209,6 +222,7 @@ public:
             button.fontRole=ui::VisualKey::panelType;
             button.setButtonText(musicalNames[i]);
             button.setTooltip(musicalNames[i]);
+            button.setName(musicalNames[i]);
             button.onClick=[this,i]
             {
                 choose(index);
@@ -253,6 +267,8 @@ public:
     void update(unsigned slot,const Region& r,const Palette& palette,bool focus)
     {
         const auto ink=palette.ink(r.model);
+        compact.setSelectedId(int(r.model)+1,juce::dontSendNotification);
+        compact.setColour(juce::ComboBox::textColourId,ui::visualTextInk(ink,5.5));
         if (index!=slot) { index=slot; resized(); }
         if (accent!=ink || active!=r.enabled || selected!=focus)
         {
@@ -301,8 +317,16 @@ public:
         number.setBounds(label.withTrimmedLeft(19));
         route.setVisible(index!=0);
         route.setBounds(head.removeFromRight(18));
-        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 61 : 198),21);
-        for (int i=0;i<3;++i) swatches[std::size_t(i)].setBounds(modelRow.removeFromLeft(modelRow.getWidth()/(3-i)));
+        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 90 : 300),21);
+        const bool narrow = !index && modelRow.getWidth()<48*int(swatches.size());
+        compact.setVisible(narrow);
+        compact.setBounds(modelRow);
+        int remaining=int(swatches.size());
+        for (auto& swatch : swatches)
+        {
+            swatch.setVisible(!narrow);
+            swatch.setBounds(modelRow.removeFromLeft(modelRow.getWidth()/remaining--));
+        }
         hz.setVisible(index!=0); q.setVisible(index!=0);
         const auto row = ui::visualPanelRow(style);
         const auto extra = style.get(Key::panelHeight);

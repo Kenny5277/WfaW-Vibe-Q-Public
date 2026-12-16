@@ -11,7 +11,8 @@ struct Palette
     {
         using saturation::Model;
         return juce::Colour(model==Model::tape8 ? red : model==Model::tape9 ? blue :
-                            model==Model::symmetric ? third : 0xffbcbcc3u);
+                            model==Model::symmetric ? third : model==Model::rect ? 0xff21d6c1u :
+                            model==Model::fuzz ? 0xffff80b8u : 0xffbcbcc3u);
     }
 };
 inline constexpr std::array palettes{

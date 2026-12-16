@@ -62,9 +62,11 @@ inline std::array<std::uint8_t, trailerSize> encode(const Preferences& preferenc
 #if WFAW_SATURATION_CANDIDATES
     // v4 packs ten Mix bits into the spare high bits of the two flags.
     // The global/region payload, held gain and total size never move.
-    if (s.masterMix!=1000)
+    const bool extended = std::any_of(s.regions.begin(), s.regions.end(),
+        [](const auto& region) { return saturation::aggressive(region.model); });
+    if (extended || s.masterMix!=1000)
     {
-        bytes[tag.size()-1]=4;
+        bytes[tag.size()-1]=extended ? 5 : 4;
         bytes[i-2]|=std::uint8_t((s.masterMix & 63u)<<2);
         bytes[i-1]|=std::uint8_t((s.masterMix>>6)<<1);
     }
@@ -85,21 +87,22 @@ inline std::array<std::uint8_t, trailerSize> encode(const Preferences& preferenc
     return bytes;
 }
 
-inline std::optional<Preferences> decode(std::span<const std::uint8_t> bytes) noexcept
+inline std::optional<Preferences> decodePayload(std::span<const std::uint8_t> bytes, bool extended) noexcept
 {
     const auto legacy = bytes.size() == legacyTrailerSize;
 #if WFAW_SATURATION_CANDIDATES
-    if (bytes.size()==trailerSize && bytes[tag.size()-1]==4)
+    if (bytes.size()==trailerSize && (bytes[tag.size()-1]==4 || bytes[tag.size()-1]==5))
     {
         const auto flags=bytes[tag.size()+1], comp=bytes[tag.size()+2];
         const unsigned mix=(flags>>2) | ((comp>>1)<<6);
-        if (mix>=1000) return {};
+        extended = bytes[tag.size()-1]==5;
+        if (mix>1000 || (!extended && mix==1000)) return {};
         std::array<std::uint8_t,trailerSize> copy{};
         std::copy(bytes.begin(),bytes.end(),copy.begin());
         copy[tag.size()-1]=(flags&2) ? 3 : 2;
         copy[tag.size()+1]&=3;
         copy[tag.size()+2]&=1;
-        auto decoded=decode(copy);
+        auto decoded=decodePayload(copy,extended);
         if (decoded) decoded->settings.masterMix=mix;
         return decoded;
     }
@@ -110,7 +113,7 @@ inline std::optional<Preferences> decode(std::span<const std::uint8_t> bytes) no
         std::copy(bytes.begin(),bytes.end(),copy.begin());
         copy[tag.size()-1]=2;
         copy[tag.size()+1]^=2;
-        auto decoded=decode(copy);
+        auto decoded=decodePayload(copy,extended);
         if (decoded) decoded->eqBypass=true;
         return decoded;
     }
@@ -153,7 +156,15 @@ inline std::optional<Preferences> decode(std::span<const std::uint8_t> bytes) no
     result.held = get();
     const auto limit = legacy ? 12. : saturation::matchLimitDb;
     if (!settings.valid() || !(result.held >= -limit && result.held <= limit)) return {};
+    const bool hasNewMode = std::any_of(settings.regions.begin(), settings.regions.end(),
+        [](const auto& region) { return saturation::aggressive(region.model); });
+    if (hasNewMode != extended) return {};
     return result;
+}
+
+inline std::optional<Preferences> decode(std::span<const std::uint8_t> bytes) noexcept
+{
+    return decodePayload(bytes, false);
 }
 
 struct Control
@@ -183,7 +194,15 @@ public:
         publication.write(current);
     }
 #endif
-    Port() { publication.write(current); }
+    Port()
+    {
+#if WFAW_SLOT_B
+        // Only a new B instance. Restore and legacy decoding own their options.
+        for (auto& region : current.preferences.settings.regions)
+            region.tapeOptions.architecture = tape::Architecture::optimized;
+#endif
+        publication.write(current);
+    }
 
     std::optional<Control> read() const noexcept { return publication.read(); }
 

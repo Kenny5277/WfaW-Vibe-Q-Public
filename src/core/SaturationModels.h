@@ -6,8 +6,9 @@
 
 namespace wfaw::saturation {
 
-enum class Model : std::uint8_t { neutral, symmetric, biased, plate, tape, dynamicTape, highRateTape, tape8, tape9 };
-inline constexpr unsigned modelCount = 9;
+enum class Model : std::uint8_t { neutral, symmetric, biased, plate, tape, dynamicTape, highRateTape, tape8, tape9, rect = 9, fuzz = 10 };
+inline constexpr unsigned modelCount = 11;
+inline constexpr bool aggressive(Model m) noexcept { return m == Model::rect || m == Model::fuzz; }
 inline constexpr bool airwindows(Model model) noexcept { return model == Model::tape8 || model == Model::tape9; }
 
 inline bool asymmetric(Model model) noexcept { return model == Model::biased || model == Model::plate; }
@@ -121,7 +122,7 @@ struct Shaper
 {
     T residual(Model model, T input, T drive, double nativeEnergy, const Rate& rate, const Curves<T>& curves) noexcept
     {
-        if (model == Model::neutral) return T(0);
+        if (model == Model::neutral || aggressive(model)) return T(0); // Stateful paths run separately.
         if (model <= Model::plate)
             return curves.tick(static_cast<unsigned>(model) - 1, input * drive) / drive - input;
 
@@ -174,6 +175,99 @@ struct DcBlock
         output = .5 * (1. + pole) * (input - previous) + pole * output;
         previous = input;
         return output;
+    }
+};
+
+// Exact average of a clipped line over a sample interval. The lost triangles
+// are measured from their own knee. Equal endpoints never enter a division.
+inline double clipMean(double x, double y, double lo, double hi) noexcept
+{
+    const auto a = std::min(x, y), b = std::max(x, y);
+    if (b <= lo) return lo;
+    if (a >= hi) return hi;
+    if (a >= lo && b <= hi) return .5 * (a + b);
+    if (a >= lo) return hi - .5 * (hi-a) * ((hi-a)/(b-a));
+    if (b <= hi) return lo + .5 * (b-lo) * ((b-lo)/(b-a));
+    return lo + (hi-lo) * ((b - .5*(lo+hi))/(b-a));
+}
+
+struct EvenHighPass
+{
+    double band{}, low{};
+    double tick(double x, double g) noexcept
+    {
+        constexpr auto k = std::numbers::sqrt2;
+        const double hp = (x - low - (k+g)*band) / (1. + g*(k+g));
+        const double bp = band + g*hp;
+        band += 2.*g*hp;
+        low += 2.*g*bp;
+        return hp;
+    }
+};
+
+struct FuzzStage
+{
+    DcBlock coupling;
+    double previous{};
+    double tick(double from, double to, double pole) noexcept
+    {
+        const double v = 4. * coupling.tick(clipMean(from, to, -.35, 1.), pole);
+        const auto result = clipMean(previous, v, -1., .7);
+        previous = v;
+        return result;
+    }
+};
+
+struct Distortion
+{
+    EvenHighPass hp;
+    FuzzStage positive, negative;
+    DcBlock linear;
+    double last{}, priorLinear{}, pole{};
+
+    static double cutoff(double hz, double rate) noexcept
+    {
+        return std::tan(std::numbers::pi * std::clamp(hz, 1., .45*rate) / rate);
+    }
+
+    void reset(double rate) noexcept
+    {
+        *this = {};
+        pole = std::exp(-2.*std::numbers::pi*30./rate);
+    }
+
+    // RECT amount reaches .466 at +12 dB. Fade the entire difference at the
+    // bottom of the range so the fixed gain of two cannot clip at minimum.
+    static double amount(double db) noexcept
+    {
+        return db <= 12. ? .466 * ((db+36.)/48.) : .466 + .234 * ((db-12.)/18.);
+    }
+
+    double rect(double input, double amountValue, double g) noexcept
+    {
+        const double a = last, b = 2.*input;
+        last = b;
+        const double odd = clipMean(a, b, -1., 1.);
+        const double even = clipMean(a, b, 0., 1.) + clipMean(-a, -b, 0., 1.);
+        const double m = std::clamp(amountValue, 0., .7);
+        const double colour = hp.tick(even, g) * (m / (1.-m));
+        return .5 * (std::min(1., m/.233) * (odd - .5*(a+b)) + colour);
+    }
+
+    double fuzz(double input, double gain, double g) noexcept
+    {
+        const double a = last, b = gain*input;
+        last = b;
+        const auto plus = positive.tick(a,b,pole), minus = negative.tick(-a,-b,pole);
+        const double even = hp.tick(.5*(plus+minus),g);
+        // Linear companion traverses BOTH interval averages and the same DC
+        // pole. In the unclipped range the difference is exactly zero.
+        const double v = 4.*linear.tick(.5*(a+b),pole);
+        const double reference = .5*(priorLinear+v);
+        priorLinear = v;
+        constexpr auto minimum = .015849; // Includes float rounding at -36 dB
+        const double fade = std::clamp((gain-minimum)/(.1-minimum), 0., 1.);
+        return fade * (.5*(plus-minus) - reference + even) / (4.*gain);
     }
 };
 

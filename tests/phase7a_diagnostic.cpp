@@ -62,7 +62,7 @@ bool configure(juce::AudioProcessor& plugin, const Preferences& desired)
 }
 
 template<class T>
-bool verify(unsigned level, int channels)
+bool verify(unsigned level, int channels, wfaw::saturation::Model model = wfaw::saturation::Model::plate)
 {
     std::unique_ptr<juce::AudioProcessor> instance(createPluginFilter());
     auto& plugin = *instance;
@@ -79,7 +79,7 @@ bool verify(unsigned level, int channels)
     prefs.settings.level = level;
     prefs.settings.regions[0].enabled = true;
     prefs.settings.regions[0].driveDb = 24;
-    prefs.settings.regions[0].model = wfaw::saturation::Model::plate;
+    prefs.settings.regions[0].model = model;
     if (!configure(plugin, prefs)) return false;
     juce::AudioBuffer<T> audio(channels + 2, 1025);
     juce::MidiBuffer midi;
@@ -194,6 +194,12 @@ bool clipboardAndLegacy()
     std::unique_ptr<juce::AudioProcessor> first(createPluginFilter()), second(createPluginFilter()), reference(createPluginFilter());
     juce::MemoryBlock initial, configured, destination, recalledDestination, roundTrip;
     first->getStateInformation(initial);
+#if WFAW_SLOT_B
+    const auto fresh=decode({static_cast<const std::uint8_t*>(initial.getData())+phase8Bytes,trailerSize});
+    if (!fresh) return fail("B factory");
+    for (const auto& r : fresh->settings.regions)
+        if (r.tapeOptions.architecture!=wfaw::tape::Architecture::optimized) return fail("B architecture");
+#endif
     for (auto* p : first->getParameters())
     {
         const auto* id = dynamic_cast<const juce::AudioProcessorParameterWithID*>(p);
@@ -268,6 +274,10 @@ bool clipboardAndLegacy()
     legacy.append(trailer.data(), trailer.size());
     second->setStateInformation(legacy.getData(), int(legacy.getSize()));
     second->getStateInformation(roundTrip);
+    // A v1 trailer never carried an architecture. It must still restore
+    // rateAware even though the fresh B factory now uses optimized.
+    if (!configure(*reference,Preferences{})) return fail("legacy oracle");
+    reference->getStateInformation(recalledDestination);
     return roundTrip == recalledDestination || fail("legacy migration");
 }
 
@@ -476,9 +486,16 @@ bool refinementChecks()
                         if (regions[i]->active!=(i<count)) regions[i]->enable.onClick();
                     if (!global->isVisible() || global->mix.getWidth()>200 || global->getWidth()<160 ||
                         !editor->getLocalBounds().contains(global->getBounds())) return fail(__LINE__);
-                    for (unsigned j=0;j<3;++j)
-                        if (global->swatches[j].getButtonText()!=musicalNames[j] || global->swatches[j].getWidth()<48)
-                            return fail(__LINE__);
+                    const bool compact=global->compact.isVisible();
+                    if (compact && (global->compact.getWidth()<100 ||
+                        global->compact.getNumItems()!=int(wfaw::saturation::modelCount))) return fail(__LINE__);
+                    for (unsigned j=0;j<musicalNames.size();++j)
+                    {
+                        const auto& b=global->swatches[j];
+                        if (b.getButtonText()!=musicalNames[j] || b.isVisible()==compact ||
+                            (!compact && b.getWidth()<48) || (compact &&
+                            global->compact.getItemText(int(j))!=musicalNames[j])) return fail(__LINE__);
+                    }
                     for (unsigned i=0;i<8;++i)
                     {
                         const auto* r=regions[i];
@@ -746,7 +763,7 @@ bool diagnosticPresets()
     OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 #if WFAW_SATURATION_CANDIDATES
-    if (juce::String(wfaw::build::phase) != "7D.5" || juce::String(wfaw::build::milestone) != "Unified Interface Refinement")
+    if (juce::String(wfaw::build::phase) != "7E.2" || juce::String(wfaw::build::milestone) != "Saturation Engine Completion")
         return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
     auto expectedSymmetric = presets::make(presets::Id::global8, 4);
@@ -761,7 +778,7 @@ bool diagnosticPresets()
     for (unsigned i=0;i<9;++i) if (!strip(i)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     strip(1)->number.onClick();
     auto* modelMenu=dynamic_cast<juce::ComboBox*>(find("Historical models"));
-    constexpr std::array expectedMenuIds{8, 9, 2, 1, 3, 4, 5, 6, 7};
+    constexpr std::array expectedMenuIds{8, 9, 2, 10, 11, 1, 3, 4, 5, 6, 7};
     if (!modelMenu || modelMenu->getNumItems() != int(expectedMenuIds.size())) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     for (int i = 0; i < int(expectedMenuIds.size()); ++i)
     {
@@ -785,6 +802,12 @@ bool diagnosticPresets()
         plugin->getStateInformation(data);
         return decode({static_cast<const std::uint8_t*>(data.getData())+phase8Bytes,trailerSize}).value().settings;
     };
+    for (int id : {10,11,2})
+    {
+        strip(0)->compact.setSelectedId(id,juce::sendNotificationSync);
+        if (int(readback().regions[0].model)!=id-1) return false;
+    }
+    strip(1)->number.onClick();
     const auto prior=readback();
     for (unsigned i=1;i<=8;++i)
     {
@@ -849,6 +872,10 @@ bool diagnosticPresets()
     strip(8)->enable.onClick();
     if (!strip(8)->selected || !readback().regions[8].enabled ||
         !press("Region Tanh",true) || readback().regions[8].model!=saturation::Model::symmetric) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    if (!press("Collapse saturation panels",true) || !press("Region RECT",true) ||
+        readback().regions[8].model!=Model::rect || !press("Region FUZZ",true) ||
+        readback().regions[8].model!=Model::fuzz || !press("Region Tanh",true) ||
+        !press("Collapse saturation panels",false)) return false;
     strip(8)->drive.setValueFromUser(-32);
     if (readback().regions[8].driveDb!=-32.f || graph->centre(8).y>=float(graph->getHeight()-28)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     auto* master=dynamic_cast<juce::Slider*>(find("Master Saturation Mix"));
@@ -872,7 +899,8 @@ bool diagnosticPresets()
         !press("Bypass Sat",true) || graph->isVisible() || !readback().neutral ||
         !press("Bypass Sat",false) || !press("Saturation page",true) || !graph->isVisible()) return false;
     for (const auto& theme : palettes)
-        if (theme.ink(Model::tape8)==theme.ink(Model::tape9) || theme.ink(Model::tape8)==theme.ink(Model::symmetric)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        for (auto a : musicalModels) for (auto b : musicalModels)
+            if (a!=b && theme.ink(a)==theme.ink(b)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     graph->appearance(0,false);
     Settings overlap;
     overlap.regions[1]={1000,1,12,1,saturation::Model::tape8,routing::Placement::stereo,true};
@@ -904,7 +932,7 @@ bool diagnosticPresets()
         for (auto name : {
 #if WFAW_SATURATION_CANDIDATES
                           "Saturation regions","Global","Region 1","Region 8","Collapse saturation panels","Master Saturation Mix",
-                          "Region Tape 8","Region Tanh","Pre","Post","Bypass EQ","Bypass Sat"
+                          "Region Tape 8","Region Tape 9","Region Tanh","Region RECT","Region FUZZ","Pre","Post","Bypass EQ","Bypass Sat"
 #else
                           "Diagnostic presets","Requested oversampling quality",
                           "Copy selected stage setting to all enabled stages, including Global",
@@ -1025,6 +1053,23 @@ bool mixRecall()
             const auto r=decode(bytes);
             if (!r || r->settings!=p.settings || r->held!=p.held || r->eqBypass!=eqOff) return false;
         }
+    for (auto model : {wfaw::saturation::Model::rect,wfaw::saturation::Model::fuzz})
+        for (bool enabled : {false,true}) for (unsigned mix : {0u,567u,1000u})
+        {
+            Preferences fresh;
+            fresh.settings.masterMix=mix;
+            fresh.eqBypass=enabled;
+            fresh.settings.regions[8].model=model;
+            fresh.settings.regions[8].enabled=enabled;
+            auto data=encode(fresh);
+            const auto back=decode(data);
+            if (data[4]!=5 || !back || back->settings!=fresh.settings || back->eqBypass!=enabled) return false;
+            data[4]=4;
+            if (decode(data)) return false;
+            data[4]=5;
+            data[9+8*21]=11;
+            if (decode(data)) return false;
+        }
     auto invalid=encode(Preferences{});
     invalid[4]=4; invalid[7]=255;
     if (decode(invalid)) return false;
@@ -1036,6 +1081,17 @@ bool mixRecall()
     if (!configure(*one,p)) return false;
     juce::MemoryBlock state;
     one->getStateInformation(state);
+    const auto legacyJson=clipboard::decodeText(clipboard::encodeText(state));
+    if (!legacyJson || *legacyJson!=state) return false;
+    two->setStateInformation(state.getData(),int(state.getSize()));
+    juce::MemoryBlock oldCopy;
+    two->getStateInformation(oldCopy);
+    if (oldCopy!=state) return false;
+    p.settings.regions[2].model=wfaw::saturation::Model::rect;
+    p.settings.regions[4].model=wfaw::saturation::Model::fuzz;
+    p.settings.regions[4].enabled=true;
+    if (!configure(*one,p)) return false;
+    one->getStateInformation(state);
     const auto json=clipboard::decodeText(clipboard::encodeText(state));
     if (!json || *json!=state) return false;
     two->setStateInformation(state.getData(),int(state.getSize()));
@@ -1043,7 +1099,16 @@ bool mixRecall()
     two->getStateInformation(copy);
     if (copy.getSize()!=phase8Bytes+trailerSize) return false;
     const auto restored=decode({static_cast<const std::uint8_t*>(copy.getData())+phase8Bytes,trailerSize});
-    return restored && restored->settings==p.settings && restored->eqBypass && restored->held==p.held;
+    if (!restored || restored->settings!=p.settings || !restored->eqBypass || restored->held!=p.held) return false;
+    // Loading an EQ-only payload preserves the original saturation defaults.
+    juce::UndoManager undo;
+    if (!clipboard::apply(*two,undo,juce::MemoryBlock(state.getData(),phase8Bytes),"EQ only")) return false;
+    two->getStateInformation(copy);
+    if (copy.getSize()!=phase8Bytes+trailerSize) return false;
+    const auto eq=decode({static_cast<const std::uint8_t*>(copy.getData())+phase8Bytes,trailerSize});
+    if (!eq || eq->settings!=Settings{} || eq->eqBypass || eq->held!=0 || !undo.undo()) return false;
+    two->getStateInformation(copy);
+    return copy==state;
 }
 
 template<class T>
@@ -1193,6 +1258,11 @@ int main(int argc, char**)
                 std::cerr << "Processor check failed at level " << level << ", channels " << channels << '\n';
                 return 1;
             }
+#if WFAW_SATURATION_CANDIDATES
+    for (auto mode : {wfaw::saturation::Model::rect,wfaw::saturation::Model::fuzz})
+        for (unsigned level=0;level<6;++level) for (int channels : {1,2})
+            if (!verify<float>(level,channels,mode) || !verify<double>(level,channels,mode)) return 1;
+#endif
     if (!qualityAndCapture())
     {
         std::cerr << "Held saturation matching or pending-quality boundary failed\n";
@@ -1230,6 +1300,8 @@ int main(int argc, char**)
         settings.settings.regions[0].model = wfaw::saturation::Model::tape9;
 #if WFAW_SATURATION_CANDIDATES
         settings.settings.level=2;
+        settings.settings.regions[3]={2200.f,2.f,12.f,.5f,wfaw::saturation::Model::rect,wfaw::routing::Placement::left,true};
+        settings.settings.regions[4]={550.f,2.f,12.f,.5f,wfaw::saturation::Model::fuzz,wfaw::routing::Placement::right,true};
         settings.settings.regions[1]={3390.f,1.3f,18.f,.75f,wfaw::saturation::Model::tape9,wfaw::routing::Placement::mid,true};
         settings.settings.regions[2]={140.f,1.6f,12.f,1.f,wfaw::saturation::Model::tape8,wfaw::routing::Placement::stereo,true};
         settings.settings.regions[5]={780.f,2.f,6.f,.5f,wfaw::saturation::Model::symmetric,wfaw::routing::Placement::side,true};
@@ -1305,6 +1377,6 @@ int main(int argc, char**)
     }
     if (!editorPassed) return 2;
     if (allocations != 0) return 4;
-    std::cout << "24 linked diagnostic recall/rate/precision cases passed, held Match and pending quality verified\n";
+    std::cout << "Linked diagnostic recall/rate/precision cases passed, held Match and pending quality verified\n";
     std::cout << "Complete settings JSON round trip, rejection, repeated paste, undo/redo, legacy state and Match causes passed\n";
 }

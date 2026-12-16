@@ -1,0 +1,632 @@
+#pragma once
+
+#include "AirwindowsTape.h"
+#include "KWeighting.h"
+#include "OutputGain.h"
+#include "Oversampling.h"
+#include "SaturationModels.h"
+#include "StereoRouting.h"
+
+namespace wfaw::saturation {
+
+inline constexpr unsigned regionCount = 9;
+inline constexpr unsigned latency = oversampling::sessionLatency;
+
+struct ControlPoint
+{
+    unsigned age{};
+    double fraction{};
+};
+
+inline constexpr auto controlPoints = []
+{
+    std::array<std::array<ControlPoint, 32>, oversampling::levels> result{};
+    for (unsigned level = 0; level < result.size(); ++level)
+    {
+        const auto time = oversampling::timing[level];
+        for (unsigned point = 0; point < time.factor; ++point)
+        {
+            const auto offset = time.upDelay - point;
+            result[level][point] = {offset / time.factor, double(offset % time.factor) / time.factor};
+        }
+    }
+    return result;
+}();
+
+struct Region
+{
+    float frequency{100}, q{2}, driveDb{12}, mix{1};
+    Model model{Model::symmetric};
+    routing::Placement placement{routing::Placement::stereo};
+    bool enabled{};
+    tape::Options tapeOptions;
+    bool operator==(const Region&) const = default;
+
+    bool valid() const noexcept
+    {
+        return frequency >= 20 && frequency <= 20000 && q >= .25f && q <= 16
+            && driveDb >= -36 && driveDb <= 30 && mix >= 0 && mix <= 1
+            && static_cast<unsigned>(model) < modelCount && routing::valid(placement) && tapeOptions.valid();
+    }
+};
+
+struct Settings
+{
+    std::array<Region, regionCount> regions{};
+    unsigned level{};
+    bool neutral{}, compensation{};
+    unsigned masterMix{1000}; // permille, full wet for historical settings
+    double wet() const noexcept { return double(masterMix) / 1000.; }
+    bool canMatch() const noexcept { return masterMix>=10; }
+    double appliedDb(double held) const noexcept { return compensation && !neutral ? wet()*held : 0.; }
+    bool operator==(const Settings&) const = default;
+
+    bool valid() const noexcept
+    {
+        return masterMix<=1000 && level < oversampling::levels
+            && regions[0].placement == routing::Placement::stereo
+            && std::all_of(regions.begin(), regions.end(), [](const Region& region) { return region.valid(); });
+    }
+};
+
+template<class Value>
+class Timeline
+{
+public:
+    void push(Value value) noexcept
+    {
+        head = head == 0 ? latency : head - 1;
+        history[head] = value;
+    }
+
+    const Value& at(unsigned offset) const noexcept
+    {
+        auto index = head + offset;
+        if (index > latency) index -= latency + 1;
+        return history[index];
+    }
+
+    void fill(Value value) noexcept { history.fill(value); }
+
+private:
+    std::array<Value, latency + 1> history{};
+    unsigned head{};
+};
+
+template<class T, bool usePristineShortcut, bool useSettledGains>
+class Branch
+{
+    struct Control { T drive{1}; double power{}; tape::Stages stages; };
+    struct Lane
+    {
+        oversampling::Path<T> path;
+        oversampling::Delay<T, latency, 1> pad;
+        Timeline<Control> control;
+        Shaper<T> shape;
+        FirstOrder detector;
+        double energy{};
+        Extraction filter;
+        DcBlock dc;
+        tape::Lane tapeLane;
+        T previousExcitation{};
+        double previousGain{1.};
+        unsigned stableGains{latency + 1};
+        bool unexcited{true};
+
+        void reset(unsigned level, T drive, tape::Stages gains, bool clipped) noexcept
+        {
+            path = oversampling::Path<T>(level, clipped);
+            pad = {};
+            control.fill({drive, 0., gains});
+            shape = {};
+            detector = {};
+            energy = 0.;
+            filter = {};
+            dc = {};
+            previousExcitation = {};
+            previousGain = gains.input * gains.clip;
+            stableGains = latency + 1;
+            unexcited = true;
+        }
+    };
+
+public:
+    void park() noexcept { state = State::parked; presence = 0; waiting = false; }
+    bool settled() const noexcept { return (state == State::playing || state == State::parked) && !waiting; }
+
+    void set(Region next) noexcept
+    {
+        if (requested == next) return;
+        if (requested.frequency != next.frequency || requested.q != next.q)
+        {
+            targetFrequency = std::log(next.frequency);
+            targetQ = std::log(next.q);
+        }
+        if (requested.driveDb != next.driveDb) targetDrive = T(std::pow(10., next.driveDb / 20.));
+        if (airwindows(next.model) && (requested.driveDb != next.driveDb
+            || requested.tapeOptions != next.tapeOptions || requested.model != next.model))
+            targetStages = tape::gains(next.driveDb, next.tapeOptions.mapping);
+        requested = next;
+    }
+
+    routing::Pair tick(routing::Pair input, unsigned channels, bool global, bool& resetBudget,
+                       double fs, unsigned quality, const Rate& native, const Rate& high,
+                       const Curves<T>& curves, double smooth, double dcPole) noexcept
+    {
+        const auto desired = requested.enabled && requested.model != Model::neutral
+            && (channels == 2 || routing::monoActive(requested.placement));
+        const auto changing = !desired || requested.model != model || requested.placement != placement
+            || (airwindows(model) && requested.tapeOptions != tapeOptions);
+        const auto fadeDown = 1. / (.005 * fs);
+        const auto fadeUp = 1. / (.020 * fs);
+        if (state == State::parked)
+        {
+            waiting = desired;
+            if (!desired || !resetBudget) return {};
+            resetBudget = false;
+            waiting = false;
+            start(quality, fs);
+        }
+        else if (changing)
+        {
+            if (presence == 0)
+            {
+                park();
+                waiting = desired;
+                return {};
+            }
+            state = State::retiring;
+        }
+
+        if (state == State::retiring)
+        {
+            presence = std::max(0., presence - fadeDown);
+            if (presence == 0)
+            {
+                park();
+                waiting = desired;
+                return {};
+            }
+        }
+        else if (state == State::warming)
+        {
+            if (--warm == 0) state = State::rising;
+        }
+        else if (state == State::rising)
+        {
+            presence = std::min(1., presence + fadeUp);
+            if (presence == 1) state = State::playing;
+        }
+
+        drive += T(smooth) * (targetDrive - drive);
+        if (airwindows(model) && !changing)
+        {
+            stages.input = converge(stages.input, targetStages.input, smooth);
+            stages.clip = converge(stages.clip, targetStages.clip, smooth);
+        }
+        mix += std::clamp(requested.mix - mix, -fadeDown, fadeDown);
+        blend.push(mix);
+        if (!global && (frequency != targetFrequency || q != targetQ))
+        {
+            frequency = converge(frequency, targetFrequency, smooth);
+            q = converge(q, targetQ, smooth);
+            // Both channels use the same coefficient law and maintain their own state.
+            if (coefficientCountdown == 0 || (frequency == targetFrequency && q == targetQ))
+            {
+                for (auto& lane : lanes) lane.filter.set(std::exp(frequency), std::exp(q), fs);
+                coefficientCountdown = 4;
+            }
+            --coefficientCountdown;
+        }
+
+        const auto& points = controlPoints[processingLevel];
+        const auto isTape = airwindows(model);
+        const auto cacheGains = useSettledGains && isTape && tapeOptions.architecture == tape::Architecture::optimized;
+        const auto process = [&](double value, unsigned channel)
+        {
+            auto& lane = lanes[channel];
+            const auto excitation = global ? value : lane.filter.tick(value);
+            if (model == Model::dynamicTape)
+                lane.energy = envelope(lane.energy, drive * lane.detector.tick(excitation, native.emphasis), native);
+            if (cacheGains)
+            {
+                const auto previous = lane.control.at(0).stages;
+                if (previous.input != stages.input || previous.clip != stages.clip)
+                    lane.stableGains = 0;
+            }
+            if (!cacheGains || lane.stableGains < latency + 1)
+            {
+                lane.control.push({drive, lane.energy, stages});
+                if (cacheGains) ++lane.stableGains;
+            }
+            const auto tapeControl = [&](unsigned point) noexcept
+            {
+                if (cacheGains && lane.stableGains == latency + 1) return stages;
+                const auto [age, fraction] = points[point];
+                auto g = lane.control.at(age).stages;
+                if (fraction != 0.)
+                {
+                    const auto b = lane.control.at(age + 1).stages;
+                    if (g.input != b.input) g.input = std::lerp(g.input, b.input, fraction);
+                    if (g.clip != b.clip) g.clip = std::lerp(g.clip, b.clip, fraction);
+                }
+                return g;
+            };
+            // Until the first nonzero excitation, the FIR, alignment delay and
+            // DC histories contain only zeros. Keep their clocks implicit and
+            // advance the clip RNG and delayed gain before returning silence.
+            if (usePristineShortcut && isTape && lane.unexcited)
+            {
+                lane.unexcited = T(excitation) == T{};
+                if (lane.unexcited)
+                {
+                    const auto factor = oversampling::timing[processingLevel].factor;
+                    lane.tapeLane.skipPristineZeros(factor);
+                    if (clipped)
+                    {
+                        const auto g = tapeControl(factor - 1);
+                        lane.previousGain = g.input * g.clip;
+                    }
+                    return 0.;
+                }
+            }
+            const auto residual = isTape ? lane.path.tick(T(excitation), [&](T sample, unsigned point) noexcept
+            {
+                const auto g = tapeControl(point);
+                const auto output = lane.tapeLane.tick(sample, g, clipped);
+                if (!clipped) return T(output / g.input - sample);
+                const auto delta = T(output / lane.previousGain - lane.previousExcitation);
+                lane.previousExcitation = sample;
+                lane.previousGain = g.input * g.clip;
+                return delta;
+            }) : lane.path.tick(T(excitation), [&](T sample, unsigned point) noexcept
+            {
+                const auto [age, fraction] = points[point];
+                const auto& a = lane.control.at(age);
+                auto d = a.drive;
+                auto e = a.power;
+                if (fraction != 0.)
+                {
+                    const auto& b = lane.control.at(age + 1);
+                    d = std::lerp(d, b.drive, T(fraction));
+                    e = std::lerp(e, b.power, fraction);
+                }
+                return lane.shape.residual(model, sample, d, e, high, curves);
+            });
+            const auto aligned = lane.pad.tick({residual}, padding)[0];
+            const auto post = asymmetric(model) ? lane.dc.tick(aligned, dcPole) : double(aligned);
+            return post * blend.at(latency) * presence;
+        };
+
+        if (channels == 1) return {process(input.l, 0), 0.};
+        switch (placement)
+        {
+            case routing::Placement::stereo: return {process(input.l, 0), process(input.r, 1)};
+            case routing::Placement::left: return {process(input.l, 0), 0.};
+            case routing::Placement::right: return {0., process(input.r, 1)};
+            case routing::Placement::mid:
+            {
+                const auto residual = process((input.l + input.r) * .5, 0);
+                return {residual, residual};
+            }
+            case routing::Placement::side:
+            {
+                const auto residual = process((input.l - input.r) * .5, 0);
+                return {residual, -residual};
+            }
+        }
+        return {};
+    }
+
+private:
+    enum class State { parked, warming, rising, playing, retiring };
+
+    static double converge(double value, double target, double smooth) noexcept
+    {
+        return std::abs(target - value) < 1e-8 ? target : std::lerp(value, target, smooth);
+    }
+
+    void start(unsigned quality, double fs) noexcept
+    {
+        model = requested.model;
+        placement = requested.placement;
+        tapeOptions = requested.tapeOptions;
+        stages = targetStages;
+        const auto isTape = airwindows(model);
+        const auto nativeReference = isTape && tapeOptions.architecture == tape::Architecture::native;
+        processingLevel = nativeReference ? 0u : quality;
+        clipped = isTape && tape::clips(tapeOptions.mapping);
+        padding = latency - oversampling::timing[processingLevel].latency
+            - oversampling::Path<T>::baseDelayReduction(processingLevel, clipped);
+        drive = targetDrive;
+        mix = requested.mix;
+        blend.fill(mix);
+        frequency = targetFrequency;
+        q = targetQ;
+        coefficientCountdown = 0;
+        for (unsigned index = 0; index < lanes.size(); ++index)
+        {
+            auto& lane = lanes[index];
+            lane.reset(processingLevel, drive, stages, clipped);
+            lane.filter.set(requested.frequency, requested.q, fs);
+            if (isTape)
+                lane.tapeLane.prepare(model == Model::tape8 ? 8 : 9, fs, oversampling::timing[processingLevel].factor,
+                    tapeOptions.architecture, nativeReference ? .5 : 0., 0., tape::seeds[index]);
+        }
+        warm = 512;
+        state = State::warming;
+    }
+
+    Region requested;
+    std::array<Lane, 2> lanes;
+    Timeline<double> blend;
+    T drive{1}, targetDrive{T(3.9810717055349722)};
+    double frequency{std::log(100.)}, q{std::log(2.)};
+    double targetFrequency{std::log(100.)}, targetQ{std::log(2.)};
+    double mix{1}, presence{};
+    Model model{};
+    tape::Options tapeOptions;
+    tape::Stages stages, targetStages;
+    routing::Placement placement{};
+    State state{State::parked};
+    unsigned warm{}, coefficientCountdown{}, processingLevel{}, padding{};
+    bool waiting{}, clipped{};
+};
+
+inline constexpr double matchLimitDb = 30.;
+enum class MatchStatus : unsigned
+{
+    idle, waiting, capturing, matched, insufficient, canceled, limited,
+    neutral, qualityPending, transport, saturationChanged, eqChanged, bypass,
+    audition, missingDetector, offline, invalidData
+};
+
+class Match
+{
+public:
+    void prepare(double rate) noexcept
+    {
+        weight.prepare(rate);
+        hop = static_cast<unsigned>(std::lround(rate / 20.));
+        cancel();
+        meters = {};
+    }
+
+    void start() noexcept
+    {
+        remaining = hop * 40;
+        eligible = position = 0;
+        pair = total = {};
+        status = MatchStatus::capturing;
+    }
+
+    void arm() noexcept
+    {
+        cancel();
+        meters = {};
+        status = MatchStatus::waiting;
+    }
+
+    void cancel(MatchStatus reason = MatchStatus::canceled) noexcept
+    {
+        if (status == MatchStatus::capturing || status == MatchStatus::waiting) status = reason;
+        remaining = 0;
+    }
+
+    void restore(double newValue) noexcept
+    {
+        cancel();
+        held = newValue;
+        status = MatchStatus::idle;
+    }
+
+    // Both meter inputs are on the compensated output timeline.
+    bool tick(routing::Pair input, routing::Pair output, unsigned channels, double wet=1.) noexcept
+    {
+        if (status != MatchStatus::waiting && status != MatchStatus::capturing) return false;
+        const auto power = [&](routing::Pair x, unsigned lane)
+        {
+            const auto left = meters[lane][0].tick(x.l, weight);
+            if (channels == 1) return left * left;
+            const auto right = meters[lane][1].tick(x.r, weight);
+            return .5 * (left * left + right * right);
+        };
+        const std::array energy{power(input, 0), power(output, 1)};
+        if (remaining == 0) return false;
+        if (!std::isfinite(energy[0]) || !std::isfinite(energy[1]))
+        {
+            cancel(MatchStatus::invalidData);
+            meters = {};
+            return false;
+        }
+        for (unsigned i = 0; i < 2; ++i) pair[i] += energy[i];
+        if (++position == hop)
+        {
+            if (pair[0] >= 1e-6 * hop)
+            {
+                for (unsigned i = 0; i < 2; ++i) total[i] += pair[i];
+                eligible += hop;
+            }
+            pair = {};
+            position = 0;
+        }
+        if (--remaining != 0) return false;
+        if (eligible < hop * 10 || total[1] < eligible * 1e-12)
+        {
+            status = MatchStatus::insufficient;
+            return false;
+        }
+        if (!std::isfinite(total[0]) || !std::isfinite(total[1]))
+        {
+            status = MatchStatus::invalidData;
+            return false;
+        }
+        // Store a full-wet equivalent. Undo the proportional dB law only
+        // after metering the actual uncompensated blended output.
+        if (!(wet>=.01 && wet<=1.)) { status=MatchStatus::insufficient; return false; }
+        const auto requested = 10. * (std::log10(total[0]) - std::log10(total[1])) / wet;
+        held = std::clamp(requested, -matchLimitDb, matchLimitDb);
+        status = std::abs(requested) >= matchLimitDb ? MatchStatus::limited : MatchStatus::matched;
+        return true;
+    }
+
+    MatchStatus status{};
+    double held{};
+
+private:
+    perceptual::Weight weight;
+    std::array<std::array<perceptual::Meter, 2>, 2> meters;
+    std::array<double, 2> pair{}, total{};
+    unsigned hop{2400}, remaining{}, eligible{}, position{};
+};
+
+template<class T, bool usePristineShortcut = true, bool useSettledGains = true>
+class Bank
+{
+public:
+    using Frame = std::array<T, 2>;
+    Bank() noexcept : curves(transferCurves()) {}
+
+    void prepare(double rate, const Settings& initial) noexcept
+    {
+        fs = rate;
+        active = initial.level;
+        native = Rate(rate);
+        high = Rate(rate * oversampling::timing[active].factor);
+        smooth = -std::expm1(-1. / (rate * .005));
+        dcPole = std::exp(-2. * std::numbers::pi * 5. / rate);
+        match.prepare(rate);
+        gain.prepare(rate, initial.wet()*match.held);
+        rampLength=std::max(1u,unsigned(std::lround(.020*rate)));
+        select(initial);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        for (auto& branch : branches) branch.park();
+        dry = {};
+        blend=settings.wet();
+        rampLeft=0;
+        neutralBlend = settings.neutral ? 0. : 1.;
+        compensation = settings.compensation && !settings.neutral ? 1. : 0.;
+        neutral = {};
+        cancel();
+    }
+
+    void select(const Settings& next) noexcept
+    {
+        if (next == settings) return;
+        cancel(next.neutral ? MatchStatus::neutral : next.level != active
+              ? MatchStatus::qualityPending : MatchStatus::saturationChanged);
+        if (next.masterMix!=settings.masterMix)
+        {
+            rampLeft=rampLength;
+            step=(next.wet()-blend)/rampLength;
+            gain.setTarget(next.wet()*match.held);
+        }
+        settings = next;
+        for (unsigned i = 0; i < branches.size(); ++i) branches[i].set(settings.regions[i]);
+    }
+
+    void restoreGain(double value) noexcept
+    {
+        cancel();
+        match.restore(value);
+        gain.setTarget(settings.wet()*value);
+    }
+
+    void requestMatch() noexcept
+    {
+        match.arm();
+        matchWait = unsigned(std::lround(fs * .075)) + latency;
+        if (settings.neutral) cancel(MatchStatus::neutral);
+        else if (settings.level != active) cancel(MatchStatus::qualityPending);
+        else if (!settings.canMatch()) cancel(MatchStatus::insufficient);
+    }
+
+    void cancel(MatchStatus reason = MatchStatus::canceled) noexcept
+    {
+        matchWait = 0;
+        match.cancel(reason);
+    }
+
+    unsigned activeLevel() const noexcept { return active; }
+    double held() const noexcept { return match.held; }
+    MatchStatus matchStatus() const noexcept { return match.status; }
+
+    Frame tick(Frame input, unsigned channels, bool measurementAllowed) noexcept
+    {
+        for (auto& sample : input)
+            if (!std::isfinite(sample)) { sample = T(0); measurementAllowed = false; }
+        const auto aligned = dry.tick(input, latency);
+        // Bound diagnostic excitation and detector energy while retaining dry headroom.
+        const auto excitation = [](T x) { return double(std::clamp(x, T(-16), T(16))); };
+        const routing::Pair source{excitation(input[0]), channels == 2 ? excitation(input[1]) : 0.};
+        routing::Pair residual{};
+        bool resetBudget = true, settled = true;
+        for (unsigned i = 0; i < branches.size(); ++i)
+        {
+            auto& branch = branches[i];
+            const auto sample = branch.tick(source, channels, i == 0, resetBudget, fs, active, native, high, curves, smooth, dcPole);
+            residual.l += sample.l;
+            residual.r += sample.r;
+            settled &= branch.settled();
+        }
+
+        neutralBlend = std::clamp(neutralBlend + (settings.neutral ? -1. : 1.) / (.005 * fs), 0., 1.);
+        // The entire summed residual is already on the delayed dry timeline.
+        if (rampLeft) blend=--rampLeft ? blend+step : settings.wet();
+        const auto nonlinearWeight = neutral.tick({neutralBlend}, latency)[0]*blend;
+        Frame combined = aligned;
+        if (nonlinearWeight != 0)
+        {
+            if (residual.l != 0.) combined[0] = safe(double(aligned[0]) + nonlinearWeight * residual.l);
+            if (channels == 2 && residual.r != 0.) combined[1] = safe(double(aligned[1]) + nonlinearWeight * residual.r);
+        }
+        if (!measurementAllowed) cancel(MatchStatus::invalidData);
+        else if (settings.neutral) cancel(MatchStatus::neutral);
+        else if (settings.level != active) cancel(MatchStatus::qualityPending);
+        else if (matchWait && settled && --matchWait == 0)
+            match.start();
+        if (match.tick({aligned[0], aligned[1]}, {combined[0], combined[1]}, channels, settings.wet()))
+            gain.setTarget(settings.wet()*match.held);
+
+        const auto correction = gain.nextScale();
+        const auto compensationTarget = settings.compensation && !settings.neutral ? 1. : 0.;
+        compensation = std::lerp(compensation, compensationTarget, smooth);
+        if (std::abs(compensation - compensationTarget) < 1e-8) compensation = compensationTarget;
+        const auto scale = blend==0. ? 1. : std::lerp(1., correction, compensation);
+        if (scale != 1.)
+            for (unsigned channel = 0; channel < channels; ++channel) combined[channel] = safe(combined[channel] * scale);
+        return combined;
+    }
+
+private:
+    static T safe(double sample) noexcept
+    {
+        return std::isfinite(sample) && std::abs(sample) <= std::numeric_limits<T>::max()
+            ? oversampling::detail::finiteAudio(T(sample)) : T(0);
+    }
+
+    static const Curves<T>& transferCurves() noexcept
+    {
+        static const Curves<T> curves;
+        return curves;
+    }
+
+    const Curves<T>& curves;
+    std::array<Branch<T, usePristineShortcut, useSettledGains>, regionCount> branches;
+    oversampling::Delay<T, latency> dry;
+    oversampling::Delay<double, latency, 1> neutral;
+    Match match;
+    gain::OutputGain gain;
+    Settings settings;
+    Rate native{48000.}, high{48000.};
+    double blend{1.}, step{};
+    unsigned rampLength{1}, rampLeft{};
+    double fs{48000.}, smooth{.004}, dcPole{}, neutralBlend{1.}, compensation{};
+    unsigned active{}, matchWait{};
+};
+
+} // namespace wfaw::saturation

@@ -93,7 +93,7 @@ private:
     unsigned head{};
 };
 
-template<class T, bool usePristineShortcut, bool useSettledGains>
+template<class T, bool usePristineShortcut, bool useSettledGains, bool cacheTanh>
 class Branch
 {
     struct Control { T drive{1}; double power{}; tape::Stages stages; };
@@ -103,6 +103,8 @@ class Branch
         oversampling::Delay<T, latency, 1> pad;
         Timeline<Control> control;
         Shaper<T> shape;
+        Distortion distortion;
+        unsigned stableDrive{};
         FirstOrder detector;
         double energy{};
         Extraction filter;
@@ -119,6 +121,7 @@ class Branch
             pad = {};
             control.fill({drive, 0., gains});
             shape = {};
+            stableDrive = latency + 1;
             detector = {};
             energy = 0.;
             filter = {};
@@ -146,6 +149,7 @@ public:
         if (airwindows(next.model) && (requested.driveDb != next.driveDb
             || requested.tapeOptions != next.tapeOptions || requested.model != next.model))
             targetStages = tape::gains(next.driveDb, next.tapeOptions.mapping);
+        if (next.model == Model::rect) targetAmount = Distortion::amount(next.driveDb);
         requested = next;
     }
 
@@ -165,7 +169,7 @@ public:
             if (!desired || !resetBudget) return {};
             resetBudget = false;
             waiting = false;
-            start(quality, fs);
+            start(quality, fs, global);
         }
         else if (changing)
         {
@@ -199,6 +203,7 @@ public:
         }
 
         drive += T(smooth) * (targetDrive - drive);
+        if (model == Model::rect) amount = converge(amount, targetAmount, smooth);
         if (airwindows(model) && !changing)
         {
             stages.input = converge(stages.input, targetStages.input, smooth);
@@ -214,11 +219,16 @@ public:
             if (coefficientCountdown == 0 || (frequency == targetFrequency && q == targetQ))
             {
                 for (auto& lane : lanes) lane.filter.set(std::exp(frequency), std::exp(q), fs);
+                if (aggressive(model))
+                    hpTarget = Distortion::cutoff(.5 * std::min(std::exp(frequency), .45*fs), coreRate);
                 coefficientCountdown = 4;
             }
             --coefficientCountdown;
         }
 
+        // Non-dynamic models have no detector. Reuse its timeline field for
+        // the smoothed TPT coefficient, aligned to the interpolator delay.
+        if (aggressive(model)) hpG = converge(hpG, hpTarget, smooth);
         const auto& points = controlPoints[processingLevel];
         const auto isTape = airwindows(model);
         const auto cacheGains = useSettledGains && isTape && tapeOptions.architecture == tape::Architecture::optimized;
@@ -234,9 +244,20 @@ public:
                 if (previous.input != stages.input || previous.clip != stages.clip)
                     lane.stableGains = 0;
             }
-            if (!cacheGains || lane.stableGains < latency + 1)
+            // The settled Tanh shortcut is instantiated only by the paired
+            // qualification fixture until Windows parity and timing are reviewed.
+            bool settledTanh = false;
+            if constexpr (cacheTanh)
+                if (model == Model::symmetric)
+                {
+                    if (lane.control.at(0).drive != drive) lane.stableDrive = 0;
+                    settledTanh = lane.stableDrive == latency + 1;
+                    if (!settledTanh) ++lane.stableDrive;
+                }
+            if (!settledTanh && (!cacheGains || lane.stableGains < latency + 1))
             {
-                lane.control.push({drive, lane.energy, stages});
+                lane.control.push({model == Model::rect ? T(amount) : drive,
+                                   aggressive(model) ? hpG : lane.energy, stages});
                 if (cacheGains) ++lane.stableGains;
             }
             const auto tapeControl = [&](unsigned point) noexcept
@@ -282,6 +303,8 @@ public:
             }) : lane.path.tick(T(excitation), [&](T sample, unsigned point) noexcept
             {
                 const auto [age, fraction] = points[point];
+                if constexpr (cacheTanh)
+                    if (settledTanh) return lane.shape.residual(model, sample, drive, 0., high, curves);
                 const auto& a = lane.control.at(age);
                 auto d = a.drive;
                 auto e = a.power;
@@ -291,6 +314,8 @@ public:
                     d = std::lerp(d, b.drive, T(fraction));
                     e = std::lerp(e, b.power, fraction);
                 }
+                if (model == Model::rect) return T(lane.distortion.rect(sample, d, e));
+                if (model == Model::fuzz) return T(lane.distortion.fuzz(sample, d, e));
                 return lane.shape.residual(model, sample, d, e, high, curves);
             });
             const auto aligned = lane.pad.tick({residual}, padding)[0];
@@ -326,7 +351,7 @@ private:
         return std::abs(target - value) < 1e-8 ? target : std::lerp(value, target, smooth);
     }
 
-    void start(unsigned quality, double fs) noexcept
+    void start(unsigned quality, double fs, bool global) noexcept
     {
         model = requested.model;
         placement = requested.placement;
@@ -339,6 +364,11 @@ private:
         padding = latency - oversampling::timing[processingLevel].latency
             - oversampling::Path<T>::baseDelayReduction(processingLevel, clipped);
         drive = targetDrive;
+        amount = targetAmount;
+        coreRate = fs * oversampling::timing[processingLevel].factor;
+        if (aggressive(model))
+            hpG = hpTarget = Distortion::cutoff(global ? (model == Model::rect ? 60. : 35.)
+                : .5 * std::min(double(requested.frequency), .45*fs), coreRate);
         mix = requested.mix;
         blend.fill(mix);
         frequency = targetFrequency;
@@ -349,6 +379,11 @@ private:
             auto& lane = lanes[index];
             lane.reset(processingLevel, drive, stages, clipped);
             lane.filter.set(requested.frequency, requested.q, fs);
+            if (aggressive(model))
+            {
+                lane.distortion.reset(coreRate);
+                lane.control.fill({model == Model::rect ? T(amount) : drive, hpG, stages});
+            }
             if (isTape)
                 lane.tapeLane.prepare(model == Model::tape8 ? 8 : 9, fs, oversampling::timing[processingLevel].factor,
                     tapeOptions.architecture, nativeReference ? .5 : 0., 0., tape::seeds[index]);
@@ -364,6 +399,7 @@ private:
     double frequency{std::log(100.)}, q{std::log(2.)};
     double targetFrequency{std::log(100.)}, targetQ{std::log(2.)};
     double mix{1}, presence{};
+    double amount{}, targetAmount{}, hpG{}, hpTarget{}, coreRate{};
     Model model{};
     tape::Options tapeOptions;
     tape::Stages stages, targetStages;
@@ -480,7 +516,7 @@ private:
     unsigned hop{2400}, remaining{}, eligible{}, position{};
 };
 
-template<class T, bool usePristineShortcut = true, bool useSettledGains = true>
+template<class T, bool usePristineShortcut = true, bool useSettledGains = true, bool cacheTanh = false>
 class Bank
 {
 public:
@@ -616,7 +652,7 @@ private:
     }
 
     const Curves<T>& curves;
-    std::array<Branch<T, usePristineShortcut, useSettledGains>, regionCount> branches;
+    std::array<Branch<T, usePristineShortcut, useSettledGains, cacheTanh>, regionCount> branches;
     oversampling::Delay<T, latency> dry;
     oversampling::Delay<double, latency, 1> neutral;
     Match match;

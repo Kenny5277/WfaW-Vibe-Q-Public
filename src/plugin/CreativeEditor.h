@@ -29,7 +29,7 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     ui::VisualToggle pre{"Pre"},post{"Post"},comp{"Gain Compensation"};
     MixBar master{true},regionMix{true};
     std::array<Quiet,6> factors,swatches;
-    std::array<Quiet,3> modelsRow;
+    std::array<Quiet,choices.size()> modelsRow;
     juce::ComboBox architecture,mapping,preset,bulk,model;
     unsigned selected{1},ticks{};
     bool onEq{},group{},first{},satHistory{},expanded{},folded=Appearance::read("folded.txt")==1,
@@ -316,10 +316,10 @@ public:
             };
             addChildComponent(option);
         }
-        for (unsigned i=0;i<3;++i)
+        for (unsigned i=0;i<choices.size();++i)
         {
             auto& b=modelsRow[i];
-            b.setButtonText(i==0 ? "Tape 8" : i==1 ? "Tape 9" : "Tanh");
+            b.setButtonText(musicalNames[i]);
             b.setName("Region "+b.getButtonText());
             b.algorithm=true;
             b.onClick=[this,i]{region(selected,[i](Region& r){r.model=choices[i];});};
@@ -480,7 +480,7 @@ public:
         const auto contextHeight = 28 + spacing;
         auto context=panel.removeFromTop(contextHeight);
         advanced.setBounds(context.removeFromRight(78));
-        const auto contextWidth = 439 + 3*spacing;
+        const auto contextWidth = 256 + int(choices.size())*(61+spacing);
         auto center=context.withSizeKeepingCentre(contextWidth,contextHeight-2).withX((frameWidth-contextWidth)/2);
         regionLabel.setBounds(center.removeFromLeft(56));
         for (auto& b:modelsRow) b.setBounds(center.removeFromLeft(61+spacing).reduced(1,2));
@@ -573,7 +573,7 @@ private:
         };
         architecture.setName("Tape processing architecture");
         architecture.setTooltip("Select Tape processing architecture");
-        architecture.addItemList({"Native reference","Adapted rate-aware","Adapted guarded","Adapted quadratic","Optimized (experimental)"},1);
+        architecture.addItemList({"Native reference","Adapted rate-aware","Adapted guarded","Adapted quadratic","Optimized (B default)"},1);
         mapping.addItemList({"Tape only","Unity clipper","Proportional","Tape first","Anchor A","Anchor B","Anchor C"},1);
         architecture.onChange=[this]{region(selected,[this](Region& b)
             {b.tapeOptions.architecture=tape::Architecture(architecture.getSelectedId()-1);});};
@@ -689,7 +689,7 @@ private:
             details.setText(juce::String(build::phase)+" / "+build::revision+"   |   138 samples   |   "+factors[live].getButtonText()
                +(port.overload() ? "   |   Peak above 0 dBFS" : "   |   "+juce::String(status[result])),silent);
         }
-        for (unsigned i=0;i<3;++i)
+        for (unsigned i=0;i<choices.size();++i)
         {
             modelsRow[i].colour(palette.ink(choices[i]));
             modelsRow[i].setToggleState(r.model==choices[i],silent);

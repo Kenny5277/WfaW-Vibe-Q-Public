@@ -9,7 +9,8 @@ namespace wfaw::saturation_diagnostic::clipboard {
 
 inline constexpr char format[] = "WfaW Vibe Q Settings";
 inline constexpr std::array modelNames{"neutral", "symmetricTanh", "biasedTanh", "loadedPlate",
-    "frequencyTape", "dynamicNative", "dynamicHighRate", "tape8", "tape9"};
+    "frequencyTape", "dynamicNative", "dynamicHighRate", "tape8", "tape9", "rect", "fuzz"};
+static_assert(modelNames.size() == saturation::modelCount);
 inline constexpr std::array placementNames{"stereo", "left", "right", "mid", "side"};
 inline constexpr std::array architectureNames{"native", "rateAware", "guarded", "quadratic", "optimized"};
 inline constexpr std::array mappingNames{"tapeOnly", "unityClip", "proportional", "tapeFirst", "anchorA", "anchorB", "anchorC"};
@@ -199,6 +200,9 @@ inline std::optional<juce::MemoryBlock> decodeText(const juce::String& text, juc
             || !field(row->getProperty("driveDb"), region.driveDb, -36., 30.)
             || !field(row->getProperty("mix"), region.mix, 0., 1.) || !region.valid())
             return reject(label + " · invalid parameter value");
+#if !WFAW_SATURATION_CANDIDATES
+        if (saturation::aggressive(region.model)) return reject("Unsupported diagnostic model");
+#endif
         if (row->getProperties().size() != 10) return reject(label + " · unexpected fields");
     }
     if (!settings.valid()) return reject("Global placement must be stereo");

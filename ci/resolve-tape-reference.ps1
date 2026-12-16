@@ -20,8 +20,27 @@ $paths = @($files | ForEach-Object { [IO.Path]::GetRelativePath($source, $_.Full
 if (!$paths.Count -or (Compare-Object @($ref.files.Keys) $paths -CaseSensitive)) {
     throw "Reference $Version file inventory mismatch"
 }
+# The four edited paths are doubly pinned. Check the reviewed B bytes
+# before feeding the unmodified A copies through the original 7D.2 checks.
+$reviewedB = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'phase7e-reviewed.json') | ConvertFrom-Json -AsHashtable
+if ($Version -eq '7D.2') {
+    $expectedB = @('src/core/SaturationBank.h','src/core/SaturationModels.h',
+                   'src/plugin/SaturationClipboard.h','src/plugin/SaturationDiagnostic.h')
+    $frozen = Join-Path $PSScriptRoot 'references/7D.5'
+    $saved = @(Get-ChildItem -LiteralPath $frozen -File -Recurse -Force | ForEach-Object {
+        [IO.Path]::GetRelativePath($frozen, $_.FullName).Replace('\','/')
+    })
+    if ((Compare-Object $expectedB @($reviewedB.Keys) -CaseSensitive) -or
+        (Compare-Object $expectedB $saved -CaseSensitive)) { throw 'Unexpected 7E.2 review inventory' }
+}
 foreach ($path in $paths) {
     $file = Join-Path $source $path
+    if ($Version -eq '7D.2' -and $reviewedB.ContainsKey($path)) {
+        if ((Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant() -cne $reviewedB[$path]) {
+            throw "Phase 7E.2 reviewed SHA-256 mismatch for $path"
+        }
+        $file = Join-Path $frozen $path
+    }
     if ($Version -eq '7D.2' -and $path -ceq 'src/plugin/SaturationDiagnostic.h') {
         # Pin the complete reviewed 356e8fe header AND verify the original 7D.2 bytes.
         $bytes = [IO.File]::ReadAllBytes($file)

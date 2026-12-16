@@ -362,7 +362,7 @@ bool saturationRecall(Host& host, juce::AudioPluginInstance& diagnostic, const c
 
 #if WFAW_SATURATION_CANDIDATES
 template<class T>
-bool isolatedSelectiveTanh(Host& host, const char* path)
+bool isolatedSelective(Host& host, const char* path, wfaw::saturation::Model mode)
 {
     using namespace wfaw::saturation_diagnostic;
     using wfaw::routing::Placement;
@@ -374,17 +374,17 @@ bool isolatedSelectiveTanh(Host& host, const char* path)
     constexpr double tolerance = std::is_same_v<T, float> ? 2e-6 : 2e-9;
     constexpr double minimumPeak = .02;
 
-    Preferences withTanh;
-    withTanh.settings.level = 0;
-    withTanh.settings.regions[0] = {100.f, 2.f, 12.f, .65f, Model::tape9, Placement::stereo, true};
-    withTanh.settings.regions[1] = {520.f, 1.4f, 15.f, .6f, Model::tape8, Placement::left, true};
-    withTanh.settings.regions[3] = {1000.f, 1.f, driveDb, mix, Model::symmetric, Placement::mid, true};
-    auto withoutTanh = withTanh;
-    withoutTanh.settings.regions[3].enabled = false;
+    Preferences withMode;
+    withMode.settings.level = 0;
+    withMode.settings.regions[0] = {100.f, 2.f, 12.f, .65f, Model::tape9, Placement::stereo, true};
+    withMode.settings.regions[1] = {520.f, 1.4f, 15.f, .6f, Model::tape8, Placement::left, true};
+    withMode.settings.regions[3] = {1000.f, 1.f, driveDb, mix, mode, Placement::mid, true};
+    auto withoutMode = withMode;
+    withoutMode.settings.regions[3].enabled = false;
 
     auto enabled = host.open(path), disabled = host.open(path), restored = host.open(path);
     if (!enabled || !disabled || !restored
-        || !configureTape(*enabled, withTanh) || !configureTape(*disabled, withoutTanh)) return false;
+        || !configureTape(*enabled, withMode) || !configureTape(*disabled, withoutMode)) return false;
     juce::MemoryBlock saved;
     enabled->getStateInformation(saved);
     restored->releaseResources();
@@ -400,15 +400,16 @@ bool isolatedSelectiveTanh(Host& host, const char* path)
             return false;
         const auto* begin = static_cast<const std::uint8_t*>(binary.getData());
         const auto* end = begin + binary.getSize();
-        const auto* trailer = std::search(begin, end, tag.begin(), tag.end());
+        const auto marker = encode(expected);
+        const auto* trailer = std::search(begin, end, marker.begin(), marker.begin()+tag.size());
         if (std::size_t(end - trailer) < trailerSize) return false;
         const auto actual = decode({trailer, trailerSize});
         return actual && actual->settings == expected.settings && actual->held == expected.held;
     };
-    if (!hasPreferences(*enabled, withTanh) || !hasPreferences(*disabled, withoutTanh)
-        || !hasPreferences(*restored, withTanh))
+    if (!hasPreferences(*enabled, withMode) || !hasPreferences(*disabled, withoutMode)
+        || !hasPreferences(*restored, withMode))
     {
-        std::cerr << "Isolated tanh VST3 state readback failed\n";
+        std::cerr << "Isolated model VST3 state readback failed\n";
         return false;
     }
 
@@ -443,7 +444,7 @@ bool isolatedSelectiveTanh(Host& host, const char* path)
         {
             if (std::memcmp(audio[0].getReadPointer(channel), audio[2].getReadPointer(channel), frames * sizeof(T)))
             {
-                std::cerr << "Isolated tanh restored VST3 render differs at block " << block << '\n';
+                std::cerr << "Isolated model restored VST3 render differs at block " << block << '\n';
                 return false;
             }
             for (unsigned i = 0; i < frames; ++i)
@@ -455,9 +456,15 @@ bool isolatedSelectiveTanh(Host& host, const char* path)
                 const auto dry = double(input(position - latency));
                 const auto expected = double(mix) * (std::tanh(dry * drive) / drive - dry);
                 peak = std::max(peak, std::abs(isolated));
-                peakError = std::max(peakError, std::abs(isolated - expected));
+                if (mode == Model::symmetric) peakError = std::max(peakError, std::abs(isolated - expected));
             }
         }
+    }
+    if (mode != Model::symmetric)
+    {
+        std::cout << "Selective VST3 mode " << int(mode) << " bits " << sizeof(T)*8
+                  << " restored byte-exact, isolated peak " << peak << '\n';
+        return peak > minimumPeak;
     }
     std::cout << "Isolated selective tanh VST3 " << sizeof(T) * 8 << "-bit peak " << peak
               << ", exact residual error " << peakError << " (limit " << tolerance << "), state recall byte-exact\n";
@@ -693,12 +700,13 @@ int main(int argc, char** argv)
         return 4;
     }
    #if WFAW_SATURATION_CANDIDATES
-    if (argc == 5 && (!isolatedSelectiveTanh<float>(host, argv[3])
-        || !isolatedSelectiveTanh<double>(host, argv[3])))
-    {
-        std::cerr << "Isolated selective tanh VST3 activity, reference or state gate failed\n";
-        return 5;
-    }
+    if (argc == 5)
+        for (auto mode : {wfaw::saturation::Model::symmetric,wfaw::saturation::Model::rect,wfaw::saturation::Model::fuzz})
+            if (!isolatedSelective<float>(host, argv[3],mode) || !isolatedSelective<double>(host, argv[3],mode))
+            {
+                std::cerr << "Isolated selective VST3 activity, reference or state gate failed\n";
+                return 5;
+            }
    #endif
    #endif
 }
