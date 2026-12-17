@@ -12,7 +12,7 @@ cmake --build --preset windows-x64 --parallel 3
 ctest --preset windows-x64
 ```
 
-The [Windows qualification workflow](.github/workflows/phase7d3.yml) specifies the production and diagnostic build flags, protected comparisons, VST3 checks, and packaging checks. The default commands above build the production configuration. The diagnostic qualification requires a manual run by the repository owner against the protected default branch.
+The [Windows qualification workflow](.github/workflows/phase7d3.yml) specifies the production and diagnostic build flags, protected comparisons, VST3 checks, and packaging checks. The default commands above build the production configuration. The repository owner manually dispatches qualification on protected main or the protected codex/phase-7e-5 review branch. Review dispatch requires the full approved SHA, free storage confirmation and reference review disabled.
 
 ## Native Design Lab
 
@@ -32,7 +32,7 @@ The original model IDs 0–8 and WSAT v1–v4 import remain supported. RECT and 
 
 ### Engineering evidence
 
-The Windows suite requires 61 tests. The live-switch test compares all 30 directed changes with frozen 7E.2 signals, checks latency and allocations, and reports nine-branch callback timings. Hosted tests keep the fixed-factor lifecycle comparison and check active restoration separately. The test-only settled Tanh cache has no effect on the plug-in. The frozen A copies in `ci/references/7D.5` supply original protected bytes and the baseline bank. The 7E.2 sources in ci/references/7E.2 preserve B verification beneath the current digest checks. Changes require independent review.
+The Windows suite requires 61 tests. The live-switch test compares all 30 directed changes with frozen 7E.2 signals, checks latency and allocations, and reports nine-branch callback timings. The switching.csv report separates 144 normal workload comparisons from 16 stress cases. Each row measures both frozen B endpoints, both live endpoints and switching. The switching P95 delta uses the slower live endpoint. A switch-only flag means only the transition missed a deadline. Hosted tests keep the fixed-factor lifecycle comparison and check active restoration separately. The test-only settled Tanh cache has no effect on the plug-in. The frozen A copies in `ci/references/7D.5` supply original protected bytes and the baseline bank. The 7E.2 sources in ci/references/7E.2 preserve B verification beneath the current digest checks. Changes require independent review.
 
 The timing files contain rotating, paired 128-frame callbacks, 48 warm-up blocks and 80 measurements per path. Signal 0 is sustained, 1 is silence and 2 is a tail. Incremental medians subtract the corresponding empty-bank median per instance, using B for the rate-aware variant. A and cache comparisons require exact bytes for incumbent settings. The existing Tape approximation check is separate.
 

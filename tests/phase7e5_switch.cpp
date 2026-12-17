@@ -1,6 +1,7 @@
 #include "SaturationBank.h"
 
 #include <chrono>
+#include <fstream>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -158,6 +159,203 @@ bool stress(double rate, unsigned channels, unsigned block)
     return true;
 }
 
+// Change both model and routing on either side of the hidden/visible boundary.
+// In the quiet variant stop input at the edit so the incoming right-hand lane has known zero history.
+// Compare the subsequent probe with the original fixed-rate B implementation.
+template<class T>
+bool concurrentEdit(int edit, bool toggle, Model target, bool sustained)
+{
+    auto live=std::make_unique<LiveBank<T>>();
+    auto reference=std::make_unique<frozenB::Bank<T>>();
+    Settings s;
+    auto& r=s.regions[1];
+    r={900.f,1.f,18.f,1.f,Model::tape9,Placement::left,true};
+    s.level=1;
+    live->restoreGain(-3.);
+    live->prepare(48000.,s);
+    frozenB::Settings b;
+    b.level=3;
+    b.regions[1]={900.f,1.f,18.f,1.f,frozenB::Model(unsigned(target)),Placement::right,true};
+    reference->prepare(48000.,b);
+    double wet=0.;
+    const auto signal=[](int n){return T(.3*std::sin(n*.114));};
+    watching=true;
+    for (int n=-2400;n<6000;++n)
+    {
+        if (n==0) { s.level=3; live->select(s); }
+        if (n==edit)
+        {
+            CHECK(live->switching());
+            r.model=target;
+            r.placement=Placement::right;
+            r.enabled=!toggle;
+            live->select(s);
+        }
+        if (toggle && n==edit+64) { r.enabled=true; live->select(s); }
+        const T x=sustained || n<edit || n>=3200 ? signal(n) : T(0);
+        const auto y=live->tick({x,-x},2,true);
+        const T probe=n>=3200 ? x : T(0);
+        const auto expected=reference->tick({probe,-probe},2,false);
+        CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        if (n>=3200)
+        {
+            CHECK(!live->qualityPending() && live->activeLevel()==3 && live->held()==-3.);
+            if (!sustained) CHECK(y==expected);
+            if (n>=3400) CHECK(y[0]==signal(n-138));
+            if (n>=3400) wet=std::max(wet,std::abs(double(y[1])+signal(n-138)));
+        }
+    }
+    watching=false;
+    CHECK(wet>1.e-5 && allocations==0);
+    return true;
+}
+
+// Compare identical input windows on fixed B endpoints, fixed candidate
+// endpoints and the live change. Rotate callback order to share runner drift.
+template<class T>
+bool profile(std::ofstream& csv, unsigned hz, unsigned frames, unsigned voices, unsigned from, unsigned to)
+{
+    using Clock=std::chrono::steady_clock;
+    const bool extreme=voices==regionCount;
+    Settings s;
+    frozenB::Settings b;
+    for (unsigned i=0;i<voices;++i)
+    {
+        const unsigned index=extreme ? i : i+1;
+        auto& r=s.regions[index];
+        const auto model=extreme ? Model::tape9 : i==0 ? Model::tape9 : i==1 ? Model::symmetric : Model::rect;
+        r={200.f+i*370.f,1.f,18.f,1.f,model,Placement::stereo,true};
+        r.tapeOptions.architecture=tape::Architecture::optimized;
+        b.regions[index]={r.frequency,r.q,r.driveDb,r.mix,frozenB::Model(unsigned(model)),
+                          r.placement,r.enabled,r.tapeOptions};
+    }
+    auto b0=std::make_unique<frozenB::Bank<T>>();
+    auto b1=std::make_unique<frozenB::Bank<T>>();
+    auto l0=std::make_unique<LiveBank<T>>();
+    auto l1=std::make_unique<LiveBank<T>>();
+    auto change=std::make_unique<LiveBank<T>>();
+    const unsigned span=voices*(512u+unsigned(std::lround(.005*hz)));
+    const unsigned blocks=(span+frames-1)/frames;
+    const unsigned repeats=extreme ? 1u : (40u+blocks-1)/blocks;
+    const double budget=frames*1.e6/hz;
+    std::array<std::vector<double>,5> times;
+    for (auto& v:times) v.reserve(blocks*repeats);
+    std::array<double,5> sums{};
+    unsigned isolatedSweeps=0;
+    std::array<T,4096> input{};
+    for (unsigned i=0;i<input.size();++i) input[i]=T(.3*std::sin(2.*std::numbers::pi*103*i/4096.));
+    for (unsigned rep=0;rep<repeats;++rep)
+    {
+        b.level=from; b0->prepare(hz,b);
+        b.level=to; b1->prepare(hz,b);
+        s.level=from; l0->prepare(hz,s); change->prepare(hz,s);
+        s.level=to; l1->prepare(hz,s);
+        unsigned pos=rep*331;
+        const auto block=[&](auto& bank,unsigned path)
+        {
+            double total=0.;
+            for (unsigned i=0;i<frames;++i)
+            {
+                const T x=input[(pos+i)%input.size()];
+                const auto y=bank.tick({x,-x},2,false);
+                total+=double(y[0])-y[1];
+            }
+            sums[path]+=total;
+        };
+        const unsigned warm=extreme ? 8192u : 2048u;
+        for (unsigned i=0;i<warm;i+=frames,pos+=frames)
+        {
+            block(*b0,0); block(*b1,1); block(*l0,2); block(*l1,3); block(*change,4);
+        }
+        for (unsigned n=0;n<blocks;++n,pos+=frames)
+        {
+            for (unsigned k=0;k<5;++k)
+            {
+                const unsigned path=(k+n+rep)%5;
+                const auto begin=Clock::now();
+                switch(path)
+                {
+                    case 0: block(*b0,0); break;
+                    case 1: block(*b1,1); break;
+                    case 2: block(*l0,2); break;
+                    case 3: block(*l1,3); break;
+                    default:
+                        if (!n) change->select(s);
+                        block(*change,4);
+                }
+                times[path].push_back(std::chrono::duration<double,std::micro>(Clock::now()-begin).count());
+            }
+            CHECK(change->switching()==(n+1<blocks));
+        }
+        CHECK(change->activeLevel()==to && !change->qualityPending());
+        // Count distinct sweeps with a transition miss and no fixed-path miss.
+        const auto late=[&](unsigned p)
+        {
+            return std::any_of(times[p].end()-blocks,times[p].end(),[&](double us){return us>budget;});
+        };
+        if (late(4) && !late(0) && !late(1) && !late(2) && !late(3)) ++isolatedSweeps;
+        CHECK(sums[0]==sums[2] && sums[1]==sums[3]);
+        for (double value:sums) CHECK(std::isfinite(value));
+    }
+    csv<<(extreme ? "stress" : "primary")<<','<<sizeof(T)*8<<','<<hz<<','<<frames<<','<<voices
+       <<','<<(1u<<from)<<','<<(1u<<to)<<','<<repeats<<','<<blocks*repeats<<','<<budget;
+    std::array<double,5> p95{};
+    std::array<unsigned,5> misses{};
+    for (unsigned p=0;p<5;++p)
+    {
+        auto& v=times[p];
+        std::sort(v.begin(),v.end());
+        const auto size=v.size();
+        p95[p]=v[(95*size-1)/100];
+        misses[p]=unsigned(v.end()-std::upper_bound(v.begin(),v.end(),budget));
+        csv<<','<<(v[(size-1)/2]+v[size/2])*.5<<','<<p95[p]<<','<<v.back()<<','<<misses[p];
+    }
+    csv<<','<<p95[2]-p95[0]<<','<<p95[3]-p95[1]<<','<<p95[4]-std::max(p95[2],p95[3])
+       <<','<<(misses[4] && !misses[0] && !misses[1] && !misses[2] && !misses[3])<<','<<isolatedSweeps<<'\n';
+    return csv.good();
+}
+
+template<class T>
+bool editCases()
+{
+    for (int n : {1,127,510,511,512,630,750,751})
+        for (bool toggle : {false,true})
+            for (auto target : {Model::rect,Model::fuzz})
+                for (bool sustained : {false,true})
+                    CHECK(concurrentEdit<T>(n,toggle,target,sustained));
+    return true;
+}
+
+bool profiles()
+{
+    std::ofstream csv("switching.csv",std::ios::trunc);
+    csv.precision(12);
+    csv<<"tier,bits,hz,frames,voices,from,to,repeats,callbacks,budget_us";
+    for (const auto* path:{"b_from","b_to","live_from","live_to","switch"})
+        for (const auto* stat:{"median_us","p95_us","max_us","misses"}) csv<<','<<path<<'_'<<stat;
+    csv<<",from_delta_p95_us,to_delta_p95_us,switch_delta_p95_us,switch_only_miss,switch_only_sweeps\n";
+    for (unsigned hz:{44100u,48000u})
+        for (unsigned voices:{1u,2u,3u})
+            for (unsigned frames:{64u,128u})
+                for (unsigned from:{1u,2u,3u})
+                    for (unsigned to:{1u,2u,3u})
+                        if (from!=to)
+                        {
+                            CHECK(profile<float>(csv,hz,frames,voices,from,to));
+                            CHECK(profile<double>(csv,hz,frames,voices,from,to));
+                        }
+    csv.flush();
+    for (unsigned hz:{96000u,192000u})
+        for (unsigned frames:{32u,128u})
+            for (unsigned from:{4u,5u})
+            {
+                CHECK(profile<float>(csv,hz,frames,regionCount,from,9-from));
+                CHECK(profile<double>(csv,hz,frames,regionCount,from,9-from));
+            }
+    csv.close();
+    return csv.good();
+}
+
 // Report representative callback cost without treating shared-runner timing
 // as a portable glitch threshold. All nine branches remain active.
 template<class T>
@@ -222,6 +420,7 @@ bool verify()
 
 int main()
 {
-    if (!verify<float>() || !verify<double>()) return 1;
+    if (!verify<float>() || !verify<double>() || !editCases<float>() || !editCases<double>() || !profiles()) return 1;
+    std::cout << "128 concurrent edits and 144 primary / 16 stress timing comparisons passed integrity checks\n";
     std::cout << "Live factor pairs, frozen B envelopes, dry alignment and request stress passed\n";
 }

@@ -3,6 +3,11 @@ name: Phase 7E.5 real-time oversampling switching Windows qualification
 on:
   workflow_dispatch:
     inputs:
+      review_sha:
+        description: Full owner-approved commit SHA required on the protected 7E.5 review branch
+        type: string
+        required: false
+        default: ''
       free_storage_confirmed:
         description: Confirm this run and its artifacts fit the free allowances with no paid usage
         type: boolean
@@ -24,7 +29,9 @@ jobs:
     if: >-
       github.repository == 'Kenny5277/WfaW-Vibe-Q-Public' &&
       github.event.repository.visibility == 'public' && inputs.free_storage_confirmed &&
-      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.ref_protected &&
+      (github.ref == 'refs/heads/main' ||
+       (github.ref == 'refs/heads/codex/phase-7e-5' && inputs.review_sha == github.sha && !inputs.reference_review)) &&
       github.actor == 'Kenny5277' && github.triggering_actor == 'Kenny5277'
     runs-on: windows-2022
     timeout-minutes: 90
@@ -38,6 +45,16 @@ jobs:
       SATURATION_DIR: build/windows-x64/WfaWSaturationDiagnostic_artefacts/Release/VST3
       PRODUCT: WfaW Vibe Q A
     steps:
+      - name: Verify the exact review ref before checkout
+        env:
+          REVIEW_SHA: ${{ inputs.review_sha }}
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -and
+              ($env:GITHUB_REF -cne 'refs/heads/codex/phase-7e-5' -or
+               $env:REVIEW_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:REVIEW_SHA -cne $env:GITHUB_SHA)) {
+            throw 'Unexpected review branch or commit'
+          }
+
       - name: Check out authorized source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -139,7 +156,7 @@ jobs:
           ctest --preset windows-x64 --output-junit "$env:GITHUB_WORKSPACE/out/logs/ctest.xml" 2>&1 |
             Tee-Object out/logs/ctest.txt
           $status = $LASTEXITCODE
-          foreach ($csv in 'quality.csv','even-split.csv','timings.csv','paired.csv') {
+          foreach ($csv in 'quality.csv','even-split.csv','timings.csv','paired.csv','switching.csv') {
             $path = Join-Path $env:BUILD_DIR $csv
             if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination out/logs }
             elseif (!$status) { throw "Missing $csv" }
@@ -148,6 +165,21 @@ jobs:
           $suite = ([xml](Get-Content out/logs/ctest.xml -Raw)).testsuite
           if ($suite.testcase.Count -ne 61 -or [int]$suite.skipped -or [int]$suite.disabled -or
               [int]$suite.failures -or [int]$suite.errors) { throw 'Incomplete CTest results' }
+          $switches = @(Import-Csv out/logs/switching.csv)
+          $primary = @($switches | Where-Object tier -eq 'primary')
+          $stress = @($switches | Where-Object tier -eq 'stress')
+          $cases = @($switches | Group-Object tier,bits,hz,frames,voices,from,to)
+          if ($primary.Count -ne 144 -or $stress.Count -ne 16 -or $cases.Count -ne 160) {
+            throw 'Incomplete switching matrix'
+          }
+          foreach ($tier in 'primary','stress') {
+            $rows = @($switches | Where-Object tier -eq $tier)
+            foreach ($path in 'b_from','b_to','live_from','live_to','switch','switch_only') {
+              $field = if ($path -eq 'switch_only') { 'switch_only_miss' } else { $path + '_misses' }
+              $hits = @($rows | Where-Object { [int]$_.$field -gt 0 }).Count
+              "$tier $path cases with deadline misses $hits / $($rows.Count)" | Tee-Object -Append out/logs/switching-summary.txt
+            }
+          }
           if (@(Import-Csv out/logs/quality.csv).Count -ne 1530 -or
               @(Import-Csv out/logs/even-split.csv).Count -ne 12 -or
               [IO.File]::ReadAllLines((Resolve-Path out/logs/paired.csv).Path).Length -ne 92161 -or
