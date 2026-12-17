@@ -270,7 +270,7 @@ public:
         pre.setName("Pre"); post.setName("Post");
         pre.setToggleState(true,silent);
         pre.onClick=post.onClick=[this]{listen();};
-        pending.setTooltip("Requested quality takes effect at the next host preparation");
+        pending.setTooltip("Quality switches on audio callbacks. A paused host may suspend processing.");
         focused.setName("Focused Drive");
         range.setName("Full Drive");
         focused.onClick=[this]{expanded=false;refresh();};
@@ -573,7 +573,7 @@ private:
         };
         architecture.setName("Tape processing architecture");
         architecture.setTooltip("Select Tape processing architecture");
-        architecture.addItemList({"Native reference","Adapted rate-aware","Adapted guarded","Adapted quadratic","Optimized (B default)"},1);
+        architecture.addItemList({"Native reference","Adapted rate-aware","Adapted guarded","Adapted quadratic","Optimized (default)"},1);
         mapping.addItemList({"Tape only","Unity clipper","Proportional","Tape first","Anchor A","Anchor B","Anchor C"},1);
         architecture.onChange=[this]{region(selected,[this](Region& b)
             {b.tapeOptions.architecture=tape::Architecture(architecture.getSelectedId()-1);});};
@@ -629,11 +629,13 @@ private:
         eqOff.colour(sectionColour(!prefs.eqBypass)); eqTab.colour(sectionColour(!prefs.eqBypass));
         satOff.colour(sectionColour(!s.neutral)); satTab.colour(sectionColour(!s.neutral));
         const auto live=active.load();
-        const bool qualityChanged=qualityLabel.getText()!=factors[live].getButtonText();
-        qualityLabel.setText(factors[live].getButtonText(),silent);
+        const bool changing=port.switching.load();
+        const auto display=changing ? juce::String("...") : factors[live].getButtonText();
+        const bool qualityChanged=qualityLabel.getText()!=display;
+        qualityLabel.setText(display,silent);
         comp.setToggleState(s.compensation,silent);
         if (!master.isMouseButtonDown()) master.setValue(s.masterMix*.1,silent);
-        match.setEnabled(s.canMatch() && !s.neutral);
+        match.setEnabled(s.canMatch() && !s.neutral && !changing && s.level==live);
         constexpr const char* status[]{"","Waiting","Capturing","Matched","Low signal","Canceled","Limit",
             "Bypassed","Pending","Transport","Edited","EQ edited","Bypassed","Audition","No detector","Offline","Invalid"};
         const auto result=unsigned(port.status());
@@ -666,11 +668,11 @@ private:
             factors[j].setVisible(open);
             factors[j].setToggleState(j==s.level,silent);
             factors[j].underline=true;
-            factors[j].colour(juce::Colour(j==live ? 0xffffffff : 0xfff1c751));
+            factors[j].colour(juce::Colour(!changing && j==live ? 0xffffffff : 0xfff1c751));
             swatches[j].setVisible(open);
             swatches[j].setToggleState(j==look.palette,silent);
         }
-        pending.setText(live==s.level ? "Oversampling" : factors[s.level].getButtonText()+" requested  /  "+factors[live].getButtonText()+" effective",silent);
+        pending.setText(changing ? factors[s.level].getButtonText()+" requested  /  switching" : live==s.level ? "Oversampling" : factors[s.level].getButtonText()+" requested  /  "+factors[live].getButtonText()+" effective",silent);
         if (onEq)
         {
             if (qualityChanged || gainChanged) updateReadouts();

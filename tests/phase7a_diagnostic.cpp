@@ -179,11 +179,34 @@ bool qualityAndCapture()
     run(108000, 110000);
     control.preferences.settings.level = 5;
     render.select(control);
+#if WFAW_SATURATION_CANDIDATES
+    run(110000, 110128);
+    if (!port.switching.load() || render.activeLevel() != 0 || port.status() != MatchStatus::qualityPending) return false;
+    run(110128, 115000);
+    if (render.activeLevel() != 5 || port.switching.load() || port.saved().held != previous
+        || port.status() == MatchStatus::qualityPending) return false;
+    render.reset();
+    if (render.activeLevel() != 5) return false;
+
+    // A request made without callbacks is consumed even by a raw bypass block.
+    control.preferences.settings.level = 3;
+    render.select(control);
+    double data[256]{};
+    data[0] = .25;
+    double* channels[]{data};
+    render.bypass(channels, 1, 256);
+    render.publish(port);
+    if (render.activeLevel() != 3 || data[latency] != .25 || port.saved().held != previous) return false;
+    run(115000, 117000);
+    if (render.activeLevel() != 3) return false;
+    control.preferences.settings.level = 5;
+#else
     run(110000, 115000);
     if (render.activeLevel() != 0 || port.saved().held != previous
         || port.status() != MatchStatus::qualityPending) return false;
     render.reset();
     if (render.activeLevel() != 0) return false;
+#endif
     render.prepare(48000., control);
     return render.activeLevel() == 5;
 }
@@ -194,11 +217,11 @@ bool clipboardAndLegacy()
     std::unique_ptr<juce::AudioProcessor> first(createPluginFilter()), second(createPluginFilter()), reference(createPluginFilter());
     juce::MemoryBlock initial, configured, destination, recalledDestination, roundTrip;
     first->getStateInformation(initial);
-#if WFAW_SLOT_B
+#if WFAW_SLOT_A || WFAW_SLOT_B
     const auto fresh=decode({static_cast<const std::uint8_t*>(initial.getData())+phase8Bytes,trailerSize});
-    if (!fresh) return fail("B factory");
+    if (!fresh) return fail("Slot factory");
     for (const auto& r : fresh->settings.regions)
-        if (r.tapeOptions.architecture!=wfaw::tape::Architecture::optimized) return fail("B architecture");
+        if (r.tapeOptions.architecture!=wfaw::tape::Architecture::optimized) return fail("Slot architecture");
 #endif
     for (auto* p : first->getParameters())
     {
@@ -275,7 +298,7 @@ bool clipboardAndLegacy()
     second->setStateInformation(legacy.getData(), int(legacy.getSize()));
     second->getStateInformation(roundTrip);
     // A v1 trailer never carried an architecture. It must still restore
-    // rateAware even though the fresh B factory now uses optimized.
+    // rateAware even though the fresh Slot factory now uses optimized.
     if (!configure(*reference,Preferences{})) return fail("legacy oracle");
     reference->getStateInformation(recalledDestination);
     return roundTrip == recalledDestination || fail("legacy migration");
@@ -333,7 +356,27 @@ bool captureReasons()
     for (unsigned i = 0; i < 256; ++i)
         peak = std::max(peak, path->process({2., 0.}, {2., 0.}, 1, 1., 1., 1.)[0]);
     path->publish(port);
-    return peak == 2.f && port.overload();
+    if (peak != 2.f || !port.overload()) return false;
+#if WFAW_SATURATION_CANDIDATES
+    playHead.position.setIsPlaying(false);
+    port.edit([](auto& s) { s.neutral = false; s.regions[0].enabled = true; });
+    const auto stopped = [&]
+    {
+        path->select(*port.read());
+        path->startBlock(false,false,false,false,false,&playHead,127);
+        for (int i=0; i<127; ++i) path->process({}, {}, 2, 1., 1., 1.);
+        path->publish(port);
+    };
+    for (int i=0; i<16; ++i) stopped();
+    port.edit([](auto& s) { s.level = 1; });
+    port.edit([](auto& s) { s.level = 5; });
+    if (path->activeLevel()!=4 || port.saved().settings.level!=5) return false;
+    stopped();
+    if (!port.switching.load()) return false;
+    for (int i=0; i<7; ++i) stopped();
+    if (port.switching.load() || path->activeLevel()!=5) return false;
+#endif
+    return true;
 }
 
 #if WFAW_SATURATION_CANDIDATES
@@ -763,7 +806,7 @@ bool diagnosticPresets()
     OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 #if WFAW_SATURATION_CANDIDATES
-    if (juce::String(wfaw::build::phase) != "7E.2" || juce::String(wfaw::build::milestone) != "Saturation Engine Completion")
+    if (juce::String(wfaw::build::phase) != "7E.5" || juce::String(wfaw::build::milestone) != "Real-Time Oversampling Switching")
         return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
     auto expectedSymmetric = presets::make(presets::Id::global8, 4);

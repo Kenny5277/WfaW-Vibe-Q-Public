@@ -196,8 +196,8 @@ public:
 #endif
     Port()
     {
-#if WFAW_SLOT_B
-        // Only a new B instance. Restore and legacy decoding own their options.
+#if WFAW_SLOT_A || WFAW_SLOT_B
+        // Only a new instance. Restore and legacy decoding own their options.
         for (auto& region : current.preferences.settings.regions)
             region.tapeOptions.architecture = tape::Architecture::optimized;
 #endif
@@ -244,6 +244,9 @@ public:
         publication.write(current);
     }
 
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    std::atomic<bool> switching{false};
+
     void match(unsigned active)
     {
         const std::lock_guard lock(writers);
@@ -255,7 +258,7 @@ public:
             publication.write(current);
             return;
         }
-        if (settings.neutral || settings.level != active)
+        if (settings.neutral || switching.load() || settings.level != active)
         {
             current.match = 0;
             notify(settings.neutral ? MatchStatus::neutral : MatchStatus::qualityPending);
@@ -444,7 +447,14 @@ public:
 
     unsigned activeLevel() const noexcept { return bank.activeLevel(); }
     void restoreHeld(double db) noexcept { bank.restoreGain(db); }
-    void publish(Port& port) const noexcept { port.publish(restore, ticket, float(bank.held()), bank.matchStatus(), peakSamples != 0); }
+    void publish(Port& port) const noexcept
+    {
+#if WFAW_SATURATION_CANDIDATES
+        port.switching.store(bank.switching());
+        if (!bank.qualityPending()) port.prepared(ticket);
+#endif
+        port.publish(restore, ticket, float(bank.held()), bank.matchStatus(), peakSamples != 0);
+    }
 
     std::array<T, 2> process(routing::Pair raw, routing::Pair eq, unsigned channels,
                              double automatic, double manual, double wet, bool valid = true) noexcept
@@ -485,6 +495,9 @@ public:
 
     void bypass(T* const* data, unsigned channels, unsigned frames) noexcept
     {
+#if WFAW_SATURATION_CANDIDATES
+        if (!hostWasBypassed || bank.qualityPending()) bank.parkBranches();
+#endif
         hostWasBypassed = true;
         bank.cancel(MatchStatus::bypass);
         peakSamples = 0;
@@ -510,7 +523,11 @@ private:
     bool eqOff{};
     double eqBlend{1.};
 #endif
+#if WFAW_SATURATION_CANDIDATES
+    saturation::LiveBank<T> bank;
+#else
     saturation::Bank<T> bank;
+#endif
     oversampling::Delay<T, latency> dry, audition;
     oversampling::Delay<double, latency> output;
     std::optional<bool> playing;

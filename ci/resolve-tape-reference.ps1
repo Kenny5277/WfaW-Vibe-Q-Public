@@ -24,6 +24,20 @@ if (!$paths.Count -or (Compare-Object @($ref.files.Keys) $paths -CaseSensitive))
 # before feeding the unmodified A copies through the original 7D.2 checks.
 $reviewedB = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'phase7e-reviewed.json') | ConvertFrom-Json -AsHashtable
 if ($Version -eq '7D.2') {
+    # Verify live files before tracing the exact frozen 7E.2 bytes through
+    # every prior gate. The unchanged model header also builds the B oracle.
+    $live = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'phase7e5-reviewed.json') | ConvertFrom-Json -AsHashtable
+    $expectedLive = @('src/core/SaturationBank.h','src/core/SaturationModels.h',
+                      'src/plugin/Processor.cpp','src/plugin/SaturationDiagnostic.h')
+    $baseline = Join-Path $PSScriptRoot 'references/7E.2'
+    $savedB = @(Get-ChildItem -LiteralPath $baseline -File -Recurse -Force | ForEach-Object {
+        [IO.Path]::GetRelativePath($baseline, $_.FullName).Replace('\','/')
+    })
+    if ((Compare-Object $expectedLive @($live.Keys) -CaseSensitive) -or
+        (Compare-Object $expectedLive $savedB -CaseSensitive) -or
+        $live['src/core/SaturationModels.h'] -cne $reviewedB['src/core/SaturationModels.h']) {
+        throw 'Unexpected 7E.5 review inventory or model change'
+    }
     $expectedB = @('src/core/SaturationBank.h','src/core/SaturationModels.h',
                    'src/plugin/SaturationClipboard.h','src/plugin/SaturationDiagnostic.h')
     $frozen = Join-Path $PSScriptRoot 'references/7D.5'
@@ -35,6 +49,12 @@ if ($Version -eq '7D.2') {
 }
 foreach ($path in $paths) {
     $file = Join-Path $source $path
+    if ($Version -eq '7D.2' -and $live.ContainsKey($path)) {
+        if ((Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant() -cne $live[$path]) {
+            throw "Phase 7E.5 reviewed SHA-256 mismatch for $path"
+        }
+        $file = Join-Path $baseline $path
+    }
     if ($Version -eq '7D.2' -and $reviewedB.ContainsKey($path)) {
         if ((Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant() -cne $reviewedB[$path]) {
             throw "Phase 7E.2 reviewed SHA-256 mismatch for $path"

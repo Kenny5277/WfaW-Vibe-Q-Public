@@ -201,11 +201,19 @@ bool script(juce::AudioPluginInstance& plugin, int channels, std::vector<std::ve
     release(plugin);
     if (!restore(plugin, tapes(0)) || !prepare<T>(plugin, 48000., channels)) return false;
     capture();
+#if WFAW_TEST_LIVE_QUALITY
+    // Keep H1 on the same effective factor in both versions. H3 exercises the changed boundary.
+    if (!restore(plugin, tapes(0))) return false;
+#else
     if (!restore(plugin, tapes(3))) return false; // pending while prepared
+#endif
     capture();
     invoke("reset", [&] { plugin.reset(); });
     capture();
     release(plugin);
+#if WFAW_TEST_LIVE_QUALITY
+    if (!restore(plugin, tapes(3))) return false;
+#endif
     if (!prepare<T>(plugin, 48000., channels)) return false;
     capture();
     // Every hosted preparation follows a release. JUCE's VST3 host may ignore
@@ -294,8 +302,7 @@ bool activation(Host& host, const char* path)
     if (!restore(*plugin, tapes(2)) || !prepare<float>(*plugin, 48000., 2)
         || !expectLevel(2, "state before activation")) return false;
 
-    // A restore while active must not change the active factor. Compare with
-    // an instance whose state still requests it.
+    // Compare active restoration with the unchanged source factor.
     const auto reference = host.open(path);
     if (!reference) return false;
     release(*reference);
@@ -305,10 +312,18 @@ bool activation(Host& host, const char* path)
     render<float>(*reference, 2);
     render<float>(*plugin, 2);
     if (!restore(*reference, tapes(2)) || !restore(*plugin, tapes(4))) return false;
+#if WFAW_TEST_LIVE_QUALITY
+    const auto source = render<float>(*reference, 2);
+    const auto switched = render<float>(*plugin, 2);
+    if (!std::equal(source.begin(), source.begin() + 512 * 2, switched.begin())
+        || same(source, switched) || plugin->getLatencySamples() != int(latency))
+        return failed("H3 live switch, warm-up or latency");
+#else
     if (!same(render<float>(*reference, 2), render<float>(*plugin, 2)))
         return failed("H3 a pending factor changed the audio");
 
-    invoke("reset with a pending factor", [&] { plugin->reset(); });
+#endif
+    invoke("reset after restore", [&] { plugin->reset(); });
     journal("observe,hosted reset inferred level " + std::to_string(inferred(render<float>(*plugin, 2))));
     release(*plugin);
     if (!prepare<float>(*plugin, 48000., 2) || !expectLevel(4, "state while active")) return false;
@@ -337,5 +352,5 @@ int main(int argc, char** argv)
             || !repeatedPreparation<double>(host, argv[2], channels)) return 3;
     std::cout << "H2/H4 repeated preparation and rate cycling matched fresh VST3 instances at 138 samples\n";
     if (!activation(host, argv[2])) return 4;
-    std::cout << "H3 the audibly active factor followed preparation, not restoration\n";
+    std::cout << "H3 activation and active restoration verified\n";
 }

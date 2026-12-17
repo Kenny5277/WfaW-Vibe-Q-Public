@@ -521,6 +521,12 @@ private:
     {
         diagnosticFloat.reset();
         diagnosticDouble.reset();
+       #if WFAW_SATURATION_CANDIDATES
+        if (diagnosticPrecision)
+            diagnosticActive.store(diagnosticPrecision == 2 ? diagnosticDouble.activeLevel() : diagnosticFloat.activeLevel(),
+                                   std::memory_order_relaxed);
+        saturationControls.switching.store(false);
+       #endif
         diagnosticAuditionToken = 0;
         diagnosticPrecision = 0;
     }
@@ -550,6 +556,7 @@ private:
         diagnosticDouble.prepare(diagnosticRate, settings);
         diagnosticActive.store(diagnosticFloat.activeLevel(), std::memory_order_relaxed);
         #if WFAW_SATURATION_DIAGNOSTIC
+        saturationControls.switching.store(false);
         saturationControls.prepared(settings.ticket);
         #endif
         diagnosticAuditionToken = 0;
@@ -567,7 +574,7 @@ private:
             lifecycleRecorder.precisionSwitched();
            #endif
             resetSaturationHistories();
-            // The common preparation boundary owns the selected quality.
+            // Reapply the latest controls to the newly selected precision.
             if (const auto controls = saturationControls.read())
             {
                 auto selected = *controls;
@@ -605,6 +612,9 @@ private:
         diagnosticAuditionToken = 0;
         path.bypass(main.getArrayOfWritePointers(), preparedChannels, unsigned(main.getNumSamples()));
        #if WFAW_SATURATION_DIAGNOSTIC
+       #if WFAW_SATURATION_CANDIDATES
+        diagnosticActive.store(path.activeLevel(), std::memory_order_relaxed);
+       #endif
         path.publish(saturationControls);
        #endif
     }

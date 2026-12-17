@@ -135,6 +135,11 @@ class Branch
 
 public:
     void park() noexcept { state = State::parked; presence = 0; waiting = false; }
+    static constexpr unsigned warmFrames = 512;
+    bool rateIndependent() const noexcept
+    {
+        return state == State::parked || (airwindows(model) && tapeOptions.architecture == tape::Architecture::native);
+    }
     bool settled() const noexcept { return (state == State::playing || state == State::parked) && !waiting; }
 
     void set(Region next) noexcept
@@ -155,7 +160,7 @@ public:
 
     routing::Pair tick(routing::Pair input, unsigned channels, bool global, bool& resetBudget,
                        double fs, unsigned quality, const Rate& native, const Rate& high,
-                       const Curves<T>& curves, double smooth, double dcPole) noexcept
+                       const Curves<T>& curves, double smooth, double dcPole, bool hidden = false) noexcept
     {
         const auto desired = requested.enabled && requested.model != Model::neutral
             && (channels == 2 || routing::monoActive(requested.placement));
@@ -194,7 +199,12 @@ public:
         }
         else if (state == State::warming)
         {
-            if (--warm == 0) state = State::rising;
+            if (--warm == 0)
+            {
+                // A fully hidden replacement has its own output crossfade.
+                state = hidden ? State::playing : State::rising;
+                if (hidden) presence = 1.;
+            }
         }
         else if (state == State::rising)
         {
@@ -388,7 +398,7 @@ private:
                 lane.tapeLane.prepare(model == Model::tape8 ? 8 : 9, fs, oversampling::timing[processingLevel].factor,
                     tapeOptions.architecture, nativeReference ? .5 : 0., 0., tape::seeds[index]);
         }
-        warm = 512;
+        warm = warmFrames;
         state = State::warming;
     }
 
@@ -516,19 +526,24 @@ private:
     unsigned hop{2400}, remaining{}, eligible{}, position{};
 };
 
-template<class T, bool usePristineShortcut = true, bool useSettledGains = true, bool cacheTanh = false>
+template<class T, bool usePristineShortcut = true, bool useSettledGains = true, bool cacheTanh = false,
+         bool liveQuality = false>
 class Bank
 {
 public:
     using Frame = std::array<T, 2>;
-    Bank() noexcept : curves(transferCurves()) {}
+    Bank() noexcept : curves(transferCurves())
+    {
+        for (unsigned i = 0; i < regionCount; ++i) slot[i] = i;
+    }
 
     void prepare(double rate, const Settings& initial) noexcept
     {
         fs = rate;
         active = initial.level;
-        native = Rate(rate);
-        high = Rate(rate * oversampling::timing[active].factor);
+        for (unsigned i = 0; i < rates.size(); ++i)
+            rates[i] = Rate(rate * oversampling::timing[i].factor);
+        fadeFrames = std::max(1u, unsigned(std::lround(.005 * rate)));
         smooth = -std::expm1(-1. / (rate * .005));
         dcPole = std::exp(-2. * std::numbers::pi * 5. / rate);
         match.prepare(rate);
@@ -540,7 +555,7 @@ public:
 
     void reset() noexcept
     {
-        for (auto& branch : branches) branch.park();
+        parkBranches();
         dry = {};
         blend=settings.wet();
         rampLeft=0;
@@ -562,7 +577,9 @@ public:
             gain.setTarget(next.wet()*match.held);
         }
         settings = next;
-        for (unsigned i = 0; i < branches.size(); ++i) branches[i].set(settings.regions[i]);
+        for (unsigned i = 0; i < regionCount; ++i) branches[slot[i]].set(settings.regions[i]);
+        if constexpr (liveQuality)
+            if (elapsed) branches[spare].set(settings.regions[cursor]);
     }
 
     void restoreGain(double value) noexcept
@@ -577,7 +594,7 @@ public:
         match.arm();
         matchWait = unsigned(std::lround(fs * .075)) + latency;
         if (settings.neutral) cancel(MatchStatus::neutral);
-        else if (settings.level != active) cancel(MatchStatus::qualityPending);
+        else if (qualityPending()) cancel(MatchStatus::qualityPending);
         else if (!settings.canMatch()) cancel(MatchStatus::insufficient);
     }
 
@@ -587,6 +604,22 @@ public:
         match.cancel(reason);
     }
 
+    // Raw host bypass owns a separate continuous dry delay. No wet history
+    // survives that boundary, so an inaudible sweep is unnecessary.
+    void parkBranches() noexcept
+    {
+        for (auto& branch : branches) branch.park();
+        if constexpr (liveQuality)
+        {
+            cursor = regionCount;
+            elapsed = 0;
+            active = settings.level;
+            clearPending();
+        }
+    }
+
+    bool switching() const noexcept { return liveQuality && cursor < regionCount; }
+    bool qualityPending() const noexcept { return switching() || settings.level != active; }
     unsigned activeLevel() const noexcept { return active; }
     double held() const noexcept { return match.held; }
     MatchStatus matchStatus() const noexcept { return match.status; }
@@ -601,14 +634,58 @@ public:
         const routing::Pair source{excitation(input[0]), channels == 2 ? excitation(input[1]) : 0.};
         routing::Pair residual{};
         bool resetBudget = true, settled = true;
-        for (unsigned i = 0; i < branches.size(); ++i)
+        if constexpr (liveQuality)
         {
-            auto& branch = branches[i];
-            const auto sample = branch.tick(source, channels, i == 0, resetBudget, fs, active, native, high, curves, smooth, dcPole);
+            // Finish a sweep before consuming the latest request. No queue,
+            // no restart starvation and no moving large filter histories.
+            if (!switching() && settings.level != active)
+            {
+                destination = settings.level;
+                cursor = 0;
+            }
+            if (switching() && !elapsed) skipUnaffected();
+            clearPending();
+        }
+        // Snapshot the index so completing one fade cannot start another
+        // replacement later in this same frame.
+        [[maybe_unused]] const auto transitioning = cursor;
+        for (unsigned i = 0; i < regionCount; ++i)
+        {
+            auto& branch = branches[slot[i]];
+            const auto level = liveQuality && switching() && i < cursor ? destination : active;
+            auto sample = branch.tick(source, channels, i == 0, resetBudget, fs, level, rates[0], rates[level], curves, smooth, dcPole);
+            if constexpr (liveQuality)
+                if (i == transitioning && (elapsed || resetBudget))
+                {
+                    auto& replacement = branches[spare];
+                    if (!elapsed) replacement.set(settings.regions[i]);
+                    const auto next = replacement.tick(source, channels, i == 0, resetBudget, fs,
+                        destination, rates[0], rates[destination], curves, smooth, dcPole, elapsed < Voice::warmFrames);
+                    if (++elapsed > Voice::warmFrames)
+                    {
+                        const double t = double(elapsed - Voice::warmFrames) / fadeFrames;
+                        const double weight = t * t * (3. - 2. * t);
+                        sample.l = std::lerp(sample.l, next.l, weight);
+                        sample.r = std::lerp(sample.r, next.r, weight);
+                        if (elapsed == Voice::warmFrames + fadeFrames)
+                        {
+                            branch.park();
+                            std::swap(slot[i], spare);
+                            elapsed = 0;
+                            ++cursor;
+                        }
+                    }
+                }
             residual.l += sample.l;
             residual.r += sample.r;
             settled &= branch.settled();
         }
+        if constexpr (liveQuality)
+            if (transitioning != cursor)
+            {
+                skipUnaffected();
+                clearPending();
+            }
 
         neutralBlend = std::clamp(neutralBlend + (settings.neutral ? -1. : 1.) / (.005 * fs), 0., 1.);
         // The entire summed residual is already on the delayed dry timeline.
@@ -622,7 +699,7 @@ public:
         }
         if (!measurementAllowed) cancel(MatchStatus::invalidData);
         else if (settings.neutral) cancel(MatchStatus::neutral);
-        else if (settings.level != active) cancel(MatchStatus::qualityPending);
+        else if (qualityPending()) cancel(MatchStatus::qualityPending);
         else if (matchWait && settled && --matchWait == 0)
             match.start();
         if (match.tick({aligned[0], aligned[1]}, {combined[0], combined[1]}, channels, settings.wet()))
@@ -639,6 +716,18 @@ public:
     }
 
 private:
+    void skipUnaffected() noexcept
+    {
+        while (switching() && branches[slot[cursor]].rateIndependent()) ++cursor;
+        if (!switching()) active = destination;
+    }
+
+    void clearPending() noexcept
+    {
+        if (!qualityPending() && match.status == MatchStatus::qualityPending)
+            match.status = MatchStatus::idle;
+    }
+
     static T safe(double sample) noexcept
     {
         return std::isfinite(sample) && std::abs(sample) <= std::numeric_limits<T>::max()
@@ -652,17 +741,24 @@ private:
     }
 
     const Curves<T>& curves;
-    std::array<Branch<T, usePristineShortcut, useSettledGains, cacheTanh>, regionCount> branches;
+    using Voice = Branch<T, usePristineShortcut, useSettledGains, cacheTanh>;
+    std::array<Voice, regionCount + unsigned(liveQuality)> branches;
+    std::array<unsigned, regionCount> slot{};
+    unsigned spare{regionCount}, cursor{regionCount}, elapsed{}, destination{}, fadeFrames{1};
     oversampling::Delay<T, latency> dry;
     oversampling::Delay<double, latency, 1> neutral;
     Match match;
     gain::OutputGain gain;
     Settings settings;
-    Rate native{48000.}, high{48000.};
+    std::array<Rate, oversampling::levels> rates{Rate(48000.), Rate(48000.), Rate(48000.),
+                                                 Rate(48000.), Rate(48000.), Rate(48000.)};
     double blend{1.}, step{};
     unsigned rampLength{1}, rampLeft{};
     double fs{48000.}, smooth{.004}, dcPole{}, neutralBlend{1.}, compensation{};
     unsigned active{}, matchWait{};
 };
+
+// Keep the Tanh cache disabled and the preparation-only laboratory reproducible.
+template<class T> using LiveBank = Bank<T, true, true, false, true>;
 
 } // namespace wfaw::saturation

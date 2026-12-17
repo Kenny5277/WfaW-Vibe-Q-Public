@@ -1,0 +1,6 @@
+{
+  "src/core/SaturationBank.h": "1f6d5dd1772e868b504b0d8a2a1f4b919a5acfa2b4afd1f76492ba818ab4986b",
+  "src/core/SaturationModels.h": "73aa5763861f9502f8081d57813b37b405aafeee7a6c84a4b70a67b00a33e151",
+  "src/plugin/Processor.cpp": "d04c6c42d4132a23862ce9d7bf49611310789e6f948dd788c500abcbc43e39b7",
+  "src/plugin/SaturationDiagnostic.h": "f78d035ccf938f3ca46299568d6901630758cbd4321eaa0116978cde4761078d"
+}
