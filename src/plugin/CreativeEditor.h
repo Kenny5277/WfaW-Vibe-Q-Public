@@ -34,7 +34,7 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     std::array<Quiet,choices.size()> modelsRow;
     juce::ComboBox architecture,mapping,preset,bulk,model;
     unsigned selected{1},ticks{};
-    bool onEq{},group{},first{},satHistory{},expanded{},folded=Appearance::read("folded.txt")==1,
+    bool onEq{},group{},first{},expanded{},folded=Appearance::read("folded.txt")==1,
          collapsed=Appearance::read("collapsed.txt")==1;
     int layoutMask{-1};
     int feedback{};
@@ -48,9 +48,10 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
 
     struct Edit final : juce::UndoableAction
     {
+        Editor& editor;
         Port& target;
         Settings before,after;
-        Edit(Port& p,const Settings& a,const Settings& b):target(p),before(a),after(b){}
+        Edit(Editor& e,const Settings& a,const Settings& b):editor(e),target(e.port),before(a),after(b){}
         bool perform() override { return apply(before,after); }
         bool undo() override { return apply(after,before); }
         bool apply(const Settings& from,const Settings& to)
@@ -60,13 +61,14 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
             {
                 if (s==from) { s=to; success=true; }
             });
+            if (success) editor.notify();
             return success;
         }
         juce::UndoableAction* createCoalescedAction(juce::UndoableAction* other) override
         {
             auto* next=dynamic_cast<Edit*>(other);
             if (next && &next->target==&target && next->before==after)
-                return new Edit(target,before,next->after);
+                return new Edit(editor,before,next->after);
             return nullptr;
         }
     };
@@ -81,9 +83,13 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
         auto next=old;
         action(next);
         if (!next.valid() || next==old) return;
-        if (!group || first) history.beginNewTransaction("Saturation");
+        if (!group || first)
+        {
+            equalizer.finishPendingWheel();
+            history.beginNewTransaction("Saturation");
+        }
         first=false;
-        if (history.perform(new Edit(port,old,next))) { satHistory=true; notify(); }
+        history.perform(new Edit(*this,old,next));
         refresh();
     }
     void region(unsigned i,const Mutation& action)
@@ -104,8 +110,11 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     }
     void navigation(bool forward)
     {
-        if (onEq && !satHistory) equalizer.sharedHistory(forward);
-        else if (forward ? history.redo() : history.undo()) notify();
+        if (!equalizer.prepareHistory()) return;
+        gesture(false);
+        if (forward) history.redo();
+        else history.undo();
+        equalizer.refreshHistoryView();
         refresh();
     }
 #if WFAW_DESIGN_LAB
@@ -173,7 +182,6 @@ private:
     void page(bool showEq)
     {
         onEq=showEq;
-        satHistory=false;
         eq->setVisible(onEq);
         for (auto* child : std::initializer_list<juce::Component*>{&graph,&pre,&post,&advanced,&focused,&range,
              &comp,&match,&master,&masterLabel,&held,&regionLabel,&mixLabel,&regionMix,&collapse})
@@ -192,6 +200,8 @@ public:
         :AudioProcessorEditor(p),owner(p),eq(std::move(child)),equalizer(static_cast<ui::EqEditor&>(*eq)),
          port(controls),active(quality)
     {
+        equalizer.sharedBypass().setWantsKeyboardFocus(true);
+        equalizer.attachHistory(&history,[this](bool forward){ navigation(forward); });
         addAndMakeVisible(*eq);
         for (auto* c : std::initializer_list<juce::Component*>{&brand,&buildLabel,&version,&copy,&paste,&undo,&redo,
              &eqTab,&satTab,&eqOff,&satOff,&masterLabel,&master,&held,&comp,&match,&outputLabel,
@@ -259,6 +269,8 @@ public:
         master.onDragStart=[this]{gesture(true);};
         master.onDragEnd=[this]{gesture(false);};
         master.onValueChange=[this]{modify([&](auto& s){s.masterMix=unsigned(std::lround(10*master.getValue()));});};
+        undo.setComponentID("shared-undo");
+        redo.setComponentID("shared-redo");
         undo.onClick=[this]{navigation(false);};
         redo.onClick=[this]{navigation(true);};
         copy.onClick=[this]
@@ -271,9 +283,10 @@ public:
         };
         paste.onClick=[this]
         {
+            equalizer.finishPendingWheel();
             const bool ok=clipboard::paste(owner,history,juce::SystemClipboard::getTextFromClipboard());
             message(ok ? "Pasted" : "Invalid paste");
-            if (ok) { satHistory=true; selectEnabled(); }
+            if (ok) selectEnabled();
             else refresh();
         };
         pre.setName("Pre"); post.setName("Post");
@@ -394,9 +407,29 @@ public:
         saveVisualDesign();
 #endif
         graph.listen(nullptr);
+        equalizer.attachHistory(nullptr,{});
         equalizer.sharedOutput().cancelGesture();
         removeChildComponent(&equalizer.sharedOutput());
         removeChildComponent(&equalizer.sharedBypass());
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        auto* focus=juce::Component::getCurrentlyFocusedComponent();
+        if (dynamic_cast<juce::TextEditor*>(focus)) return false;
+        const auto mods=key.getModifiers();
+        const auto code=key.getKeyCode();
+        if ((mods.isCommandDown() || mods.isCtrlDown()) &&
+            (code=='Z' || code=='z' || code=='Y' || code=='y'))
+        {
+            navigation(code=='Y' || code=='y' || mods.isShiftDown());
+            return true;
+        }
+        // Shared controls are siblings of the EQ editor, so their keys no longer bubble to it.
+        if ((onEq && code==juce::KeyPress::F6Key) ||
+            (code==juce::KeyPress::escapeKey && (onEq || equalizer.sharedOutput().hasKeyboardFocus(true))))
+            return equalizer.keyPressed(key);
+        return false;
     }
 
     void mouseEnter(const juce::MouseEvent&) override { repaint(); }
@@ -662,9 +695,8 @@ private:
         version.setVisible(feedback>0);
         buildLabel.setVisible(feedback==0);
         if (!feedback) version.setText({},silent);
-        const bool local=!onEq || satHistory;
-        undo.setEnabled(local ? history.canUndo() : equalizer.historyReady(false));
-        redo.setEnabled(local ? history.canRedo() : equalizer.historyReady(true));
+        undo.setEnabled(history.canUndo());
+        redo.setEnabled(history.canRedo());
         eqOff.setToggleState(!prefs.eqBypass,silent);
         satOff.setToggleState(!s.neutral,silent);
         const auto sectionColour=[](bool on){return juce::Colour(on ? 0xff9ad65d : 0xff77777c);};

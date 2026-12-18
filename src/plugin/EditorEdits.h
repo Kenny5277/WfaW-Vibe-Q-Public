@@ -59,6 +59,9 @@ public:
         revision = current;
     }
 
+   #if WFAW_SATURATION_CANDIDATES
+    juce::UndoManager* sharedHistory = nullptr;
+   #endif
     void beginGraphDrag() { graphDrag = true; }
 
     std::optional<float> graphValue(const juce::RangedAudioParameter& parameter) const
@@ -137,6 +140,15 @@ public:
         }
         if (!edits.empty())
         {
+           #if WFAW_SATURATION_CANDIDATES
+            if (sharedHistory)
+            {
+                sharedHistory->beginNewTransaction("EQ / global");
+                sharedHistory->perform(new CompletedEdit(*this, std::move(edits)));
+                sharedHistory->beginNewTransaction();
+                return;
+            }
+           #endif
             if (undo.size() == 64)
                 undo.erase(undo.begin());
             undo.push_back(std::move(edits));
@@ -179,7 +191,22 @@ public:
         if (from.empty())
             return;
 
-        auto changes = from.back();
+        if (replay(from.back(), forward))
+        {
+            to.push_back(std::move(from.back()));
+            from.pop_back();
+        }
+        else
+        {
+            undo.clear();
+            redo.clear();
+        }
+    }
+
+private:
+    bool replay(Changes& recorded, bool forward)
+    {
+        auto changes = recorded;
         if (!forward)
             for (auto& edit : changes)
                 std::swap(edit.before, edit.after);
@@ -192,21 +219,35 @@ public:
         {
             for (std::size_t i = 0; i < changes.size(); ++i)
             {
-                auto& edit = from.back()[i];
+                auto& edit = recorded[i];
                 auto& appliedValue = forward ? edit.after : edit.before;
                 appliedValue = changes[i].after;
             }
-            to.push_back(std::move(from.back()));
-            from.pop_back();
         }
-        else
-        {
-            undo.clear();
-            redo.clear();
-        }
+        return ok;
     }
 
-private:
+   #if WFAW_SATURATION_CANDIDATES
+    // The gesture already sent host changes. Only replay on Undo or subsequent Redo.
+    struct CompletedEdit final : juce::UndoableAction
+    {
+        EditorEdits& target;
+        Changes recorded;
+        const std::uint64_t revisionAtEdit;
+        bool initial = true;
+
+        CompletedEdit(EditorEdits& owner, Changes changes)
+            : target(owner), recorded(std::move(changes)), revisionAtEdit(owner.revision) {}
+        bool perform() override { return std::exchange(initial, false) || run(true); }
+        bool undo() override { return run(false); }
+        bool run(bool forward)
+        {
+            return target.revision == revisionAtEdit && target.replay(recorded, forward);
+        }
+        int getSizeInUnits() override { return int(sizeof(*this) + recorded.size() * sizeof(ParameterEdit)); }
+    };
+   #endif
+
     struct ActiveEdit
     {
         ParameterEdit edit;

@@ -504,6 +504,97 @@ bool refinementChecks()
     if (!selectTwo->getToggleState() || selectOne->getToggleState() || !dyn->getToggleState() ||
         !enable->getToggleState() || detector->isVisible()) return fail(__LINE__);
     selectOne->onClick();
+
+    // Exercise the real JUCE focus chain, including controls reparented to the outer editor.
+    editor->addToDesktop(0);
+    editor->setVisible(true);
+    editor->toFront(true);
+    const auto dispatchKey=[&](int code,int flags=0)
+    {
+        auto* peer=editor->getPeer();
+        if (!peer || !peer->handleKeyPress(juce::KeyPress(code,juce::ModifierKeys(flags),0))) return false;
+       #if JUCE_WINDOWS
+        // TextEditor delivers Escape asynchronously, as in the processor smoke tests.
+        MSG message{};
+        for (int i=0;i<128 && PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++i)
+        {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+       #endif
+        return true;
+    };
+    auto& bypass=eq->sharedBypass();
+    auto& output=eq->sharedOutput();
+    auto* gain=dynamic_cast<NumericField*>(eq->findChildWithID("overview-gainDb-01"));
+    auto* back=dynamic_cast<juce::Button*>(editor->findChildWithID("shared-undo"));
+    auto* ahead=dynamic_cast<juce::Button*>(editor->findChildWithID("shared-redo"));
+    if (!gain || !gain->isEnabled() || !back || !ahead) return fail(__LINE__);
+    eq->grabKeyboardFocus();
+    if (!eq->hasKeyboardFocus(false) || !dispatchKey(juce::KeyPress::F6Key) || !bypass.hasKeyboardFocus(false)
+        || !dispatchKey(juce::KeyPress::F6Key) || !eq->hasKeyboardFocus(false)) return fail(__LINE__);
+
+    const auto matches=[&](int stage)
+    {
+        juce::MemoryBlock state;
+        processor->getStateInformation(state);
+        if (state.getSize()!=phase8Bytes+trailerSize) return false;
+        const auto saved=decode({static_cast<const std::uint8_t*>(state.getData())+phase8Bytes,trailerSize});
+        return saved && saved->settings.level==(stage>=1 ? 2u : prefs.settings.level)
+            && std::abs(gain->getValue()-(stage>=2 ? 3. : 0.))<.001
+            && dyn->getToggleState()==(stage<3)
+            && saved->settings.regions[0].enabled==(stage>=4)
+            && std::abs(output.getValue()-(stage>=5 ? -4. : 0.))<.001
+            && bypass.getToggleState()==(stage>=6);
+    };
+    if (!matches(0) || !click("Quality 4") || !matches(1)) return fail(__LINE__);
+    gain->onBegin();
+    gain->setValueFromUser(1.,true);
+    gain->setValueFromUser(3.,true);
+    gain->onEnd();
+    if (!matches(2)) return fail(__LINE__);
+    dyn->onClick();
+    if (!matches(3) || !click("Saturation page") || !global->enable.onClick) return fail(__LINE__);
+    global->enable.onClick();
+    if (!matches(4)) return fail(__LINE__);
+    output.setValueFromUser(-4.);
+    if (!matches(5)) return fail(__LINE__);
+    bypass.setToggleState(true,juce::dontSendNotification);
+    bypass.onClick();
+    if (!matches(6)) return fail(__LINE__);
+    output.beginText();
+    auto* text=dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent());
+    if (!text || !output.isParentOf(text)) return fail(__LINE__);
+    text->insertTextAtCaret("9");
+    constexpr int ctrl=juce::ModifierKeys::ctrlModifier;
+    if (!dispatchKey('Z',ctrl) || !matches(6) || text->getText()=="9" || !dispatchKey(juce::KeyPress::escapeKey)
+        || text->isVisible() || !matches(6))
+        return fail(__LINE__);
+    bypass.grabKeyboardFocus();
+    if (!dispatchKey('Z',ctrl) || !matches(5) || !back->isEnabled()) return fail(__LINE__);
+    back->onClick();
+    if (!matches(4) || !click("EQ page")) return fail(__LINE__);
+    eq->grabKeyboardFocus();
+    for (int stage=3;stage>=0;--stage)
+        if (!dispatchKey('Z',ctrl) || !matches(stage)) return fail(__LINE__);
+    if (!ahead->isEnabled()) return fail(__LINE__);
+    ahead->onClick();
+    if (!matches(1) || !dispatchKey('Y',ctrl) || !matches(2) || !click("Saturation page")) return fail(__LINE__);
+    bypass.grabKeyboardFocus();
+    for (int stage=3;stage<=6;++stage)
+        if (!dispatchKey('Z',ctrl|juce::ModifierKeys::shiftModifier) || !matches(stage)) return fail(__LINE__);
+    for (int stage=5;stage>=0;--stage)
+    {
+        back->onClick();
+        if (!matches(stage)) return fail(__LINE__);
+    }
+    // A new edit on the other page must invalidate the old redo branch.
+    if (!click("EQ page")) return fail(__LINE__);
+    dyn->onClick();
+    eq->grabKeyboardFocus();
+    if (!dispatchKey('Y',ctrl) || ahead->isEnabled() || dyn->getToggleState() || !dispatchKey('Z',ctrl) || !matches(0))
+        return fail(__LINE__);
+    editor->removeFromDesktop();
     if (!click("Saturation page")) return fail(__LINE__);
 
     std::array<Strip*,8> regions{};
@@ -1464,22 +1555,26 @@ int main(int argc, char**)
         juce::MidiBuffer midi;
         std::uint32_t rng=123;
         double low=0;
-        for (int block=0;block<146;++block)
+        const auto feedSpectrum=[&]
         {
-            for (int i=0;i<127;++i)
+            for (int block=0;block<146;++block)
             {
-                const auto time=(block*127+i)/48000.;
-                rng=rng*1664525u+1013904223u;
-                low+=.145*(double(rng)/2147483648.-1.-low);
-                double signal=.155*low;
-                for (double hz : {110.,164.81,220.,277.18,329.63})
-                    for (int h=1;h<=38;++h)
-                        signal+=.058*std::sin(2.*std::numbers::pi*time*hz*h+.71*h*h)/std::pow(h,.91);
-                data.setSample(0,i,float(signal));
-                data.setSample(1,i,float(.87*signal+.06*low));
+                for (int i=0;i<127;++i)
+                {
+                    const auto time=(block*127+i)/48000.;
+                    rng=rng*1664525u+1013904223u;
+                    low+=.145*(double(rng)/2147483648.-1.-low);
+                    double signal=.155*low;
+                    for (double hz : {110.,164.81,220.,277.18,329.63})
+                        for (int h=1;h<=38;++h)
+                            signal+=.058*std::sin(2.*std::numbers::pi*time*hz*h+.71*h*h)/std::pow(h,.91);
+                    data.setSample(0,i,float(signal));
+                    data.setSample(1,i,float(.87*signal+.06*low));
+                }
+                plugin->processBlock(data,midi);
             }
-            plugin->processBlock(data,midi);
-        }
+        };
+        feedSpectrum();
         for (int n=0;n<150 && !graph->pull();++n) juce::Thread::sleep(4);
         if (!graph->pull()) { std::cerr<<"No live saturation spectrum\n"; return 3; }
 #endif
@@ -1493,6 +1588,7 @@ int main(int argc, char**)
                 if (auto* b=dynamic_cast<juce::TextButton*>(c); b && b->getName()==name && b->onClick)
                 {
                     b->onClick();
+                    if (!suffix) return true;
                     const auto page=editor->createComponentSnapshot(editor->getLocalBounds());
                     juce::FileOutputStream dest{juce::File(screenshot+suffix)};
                     return dest.openedOk() && juce::PNGImageFormat{}.writeImageToStream(page,dest);
@@ -1504,12 +1600,35 @@ int main(int argc, char**)
             || !capturePage("Collapse saturation panels",".restored.png")
             || !capturePage("Fold inactive regions",".all-restored.png")) return 3;
        #if WFAW_DESIGN_LAB
+        wfaw::ui::EqEditor* eq{};
+        for (auto* child : editor->getChildren())
+            if (auto* view=dynamic_cast<wfaw::ui::EqEditor*>(child)) eq=view;
+        if (!eq) return 3;
+        std::uint64_t lastFrame{};
         const auto capture=[&](const char* suffix,int w,int h,float scale=1.f)
         {
             editor->setSize(w,h);
+            if (eq->isVisible())
+            {
+                // A fresh worker frame is required for every EQ size, even after slow PNG writes.
+                std::uint64_t frame{};
+                for (int attempt=0;attempt<250;++attempt)
+                {
+                    frame=eq->pollMainSpectrum();
+                    if (frame>lastFrame) break;
+                    juce::Thread::sleep(4);
+                }
+                if (frame<=lastFrame) { std::cerr<<"No fresh EQ spectrum "<<suffix<<'\n'; return false; }
+                lastFrame=frame;
+            }
             const auto start=juce::Time::getMillisecondCounterHiRes();
             const auto page=editor->createComponentSnapshot(editor->getLocalBounds(),true,scale);
             const auto ms=juce::Time::getMillisecondCounterHiRes()-start;
+            if (eq->isVisible())
+            {
+                if (eq->paintedSpectrum()!=lastFrame) return false;
+                std::cout<<"Live EQ post spectrum painted, frame "<<lastFrame<<'\n';
+            }
             std::cout<<"Native editor snapshot "<<suffix<<" "<<page.getWidth()<<"x"<<page.getHeight()
                      <<" paint_ms="<<ms<<'\n';
             juce::FileOutputStream dest{juce::File(screenshot+suffix)};
@@ -1518,13 +1637,14 @@ int main(int argc, char**)
         };
         if (!capture(".sat-min.png",800,574) || !capture(".sat-wide.png",1480,900)) return 3;
         editor->setSize(960,663);
-       #endif
-        if (!capturePage("EQ page",".eq.png") || graph->isVisible()) return 3;
-       #if WFAW_DESIGN_LAB
-        wfaw::ui::EqEditor* eq{};
-        for (auto* child : editor->getChildren())
-            if (auto* view=dynamic_cast<wfaw::ui::EqEditor*>(child)) eq=view;
-        if (!eq) return 3;
+        if (!capturePage("EQ page",nullptr) || graph->isVisible() || !eq->isVisible()) return 3;
+        auto* post=dynamic_cast<juce::Button*>(eq->findChildWithID("analyzer-post"));
+        if (!post || !post->onClick) return 3;
+        post->setToggleState(true,juce::dontSendNotification);
+        post->onClick();
+        feedSpectrum();
+        eq->pollDynamics();
+        if (!capture(".eq.png",960,663)) return 3;
         const auto button=[&](const char* id){return dynamic_cast<juce::Button*>(eq->findChildWithID(id));};
         auto* select=button("slot-03");
         auto* dock=button("dynamic-expand");
@@ -1557,8 +1677,15 @@ int main(int argc, char**)
         }
         if (!capture(".eq-dock.png",1480,900)) return 3;
         learn->onClick();
-        if (!capture(".eq-min.png",800,574) || !capture(".eq-2x.png",960,663,2.f)) return 3;
+        feedSpectrum();
+        eq->pollDynamics();
+        if (!capture(".eq-min.png",800,574)) return 3;
+        feedSpectrum();
+        eq->pollDynamics();
+        if (!capture(".eq-2x.png",960,663,2.f)) return 3;
         dock->onClick();
+       #else
+        if (!capturePage("EQ page",".eq.png") || graph->isVisible()) return 3;
        #endif
         if (!capturePage("Saturation page",".return.png") || !graph->isVisible()) return 3;
         if (!capturePage("Bypass EQ",".eq-bypassed.png") || !capturePage("Bypass EQ",".eq-enabled.png")

@@ -682,8 +682,34 @@ public:
     }
     juce::ToggleButton& sharedBypass() { return bypass; }
     NumericField& sharedOutput() { return outputGainField; }
-    void sharedHistory(bool redo) { stepHistory(redo); }
-    bool historyReady(bool redo) { return redo ? edits.canRedo() : edits.canUndo(); }
+    void attachHistory(juce::UndoManager* manager, std::function<void(bool)> navigate)
+    {
+        edits.sharedHistory = manager;
+        navigateHistory = std::move(navigate);
+    }
+    void finishPendingWheel()
+    {
+        if (wheelSlot) finishInteraction("shared wheel boundary");
+    }
+    bool prepareHistory()
+    {
+        if (!readCurrent()) return false;
+        finishInteraction("shared history");
+        return true;
+    }
+    void refreshHistoryView() { refresh(); }
+    // The native diagnostic runs synchronously on the message thread, without timer dispatch.
+    std::uint64_t pollMainSpectrum()
+    {
+        refreshSpectrum();
+        if (!worker || !spectrum.valid || spectrum.stream != tap.currentStream()
+            || spectrum.ticket != tap.captureTicket() || spectrum.rate != sampleRate()
+            || !analyzerPost.getToggleState()
+            || !(*std::max_element(spectrum.post.begin(), spectrum.post.end()) > 1.e-9))
+            return 0;
+        return spectrum.serial;
+    }
+    std::uint64_t paintedSpectrum() const { return paintedSerial; }
    #endif
     void resized() override
     {
@@ -2075,6 +2101,9 @@ private:
 
     void stepHistory(bool forward)
     {
+       #if WFAW_SATURATION_CANDIDATES
+        if (navigateHistory) return navigateHistory(forward);
+       #endif
         if (!readCurrent())
             return;
         finishInteraction("stepHistory");
@@ -3474,8 +3503,13 @@ private:
         if (mainValid && analyzerPre.getToggleState())
             draw(spectrum.pre, spectrum.rate, true, juce::Colour(0xff818188).withAlpha(.78f), {});
         if (mainValid && analyzerPost.getToggleState())
+        {
             draw(spectrum.post, spectrum.rate, false, juce::Colour(0xffaaaaaf).withAlpha(.72f),
                  juce::Colour(0xff77777e).withAlpha(.20f));
+           #if WFAW_SATURATION_CANDIDATES
+            paintedSerial = spectrum.serial;
+           #endif
+        }
         if (sidechainValid)
             draw(sidechainSpectrum.pre, sidechainSpectrum.rate, false, juce::Colour(0xffaa95cf).withAlpha(.8f),
                  juce::Colour(0xff8f72af).withAlpha(.14f));
@@ -4198,6 +4232,10 @@ private:
     Read read;
     DragTrace& trace;
     EditorEdits edits;
+   #if WFAW_SATURATION_CANDIDATES
+    std::function<void(bool)> navigateHistory;
+    std::uint64_t paintedSerial{};
+   #endif
     analysis::TapRing<>& tap;
     std::atomic_bool& workerClaim;
     analysis::TapRing<>& sidechainTap;
