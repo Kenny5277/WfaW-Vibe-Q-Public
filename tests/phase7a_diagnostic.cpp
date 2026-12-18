@@ -829,7 +829,7 @@ bool refinementChecks()
                         global->compact.getNumItems()!=int(wfaw::saturation::modelCount)) return fail(__LINE__);
                     for (unsigned j=0;j<musicalNames.size();++j)
                     {
-                        const auto& b=global->swatches[j];
+                        auto& b=global->swatches[j];
                         if (b.getButtonText()!=musicalNames[j] || !b.isVisible() || !b.pigment ||
                             b.getWidth()<20 || b.getHeight()<22 || b.getTooltip()!=musicalNames[j] ||
                             global->compact.getItemText(int(j))!=musicalNames[j]) return fail(__LINE__);
