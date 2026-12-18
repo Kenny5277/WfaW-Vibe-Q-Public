@@ -307,6 +307,7 @@ private:
     }
 
 public:
+    void cancelDrag() { dragging=0; }
     void begin(Point p)
     {
         last = p;

@@ -178,7 +178,12 @@ private:
 class MixBar final : public juce::Slider
 {
     BarLook look;
+    bool inDrag{}, discarded{};
 public:
+    void startMixDrag() { inDrag=true; discarded=false; }
+    void endMixDrag() { inDrag=discarded=false; }
+    void cancelMixDrag() { discarded=inDrag; }
+    bool acceptsMix() const { return !discarded; }
     ui::VisualKey fontRole{ui::VisualKey::valueType};
     void updateVisualFont() { look.updateFont(*this,fontRole); }
     explicit MixBar(bool inlineValue=false)
@@ -206,6 +211,13 @@ public:
     std::function<void(unsigned,Mutation)> edit;
     std::function<void(bool)> gesture;
     unsigned index{};
+    bool numericDrag{};
+    void cancelEdits()
+    {
+        numericDrag=false;
+        for (auto* field : {&hz,&drive,&q}) field->cancelGesture();
+        mix.cancelMixDrag();
+    }
     bool selected{},active{};
     juce::Colour accent{0xffffffff};
 
@@ -260,11 +272,12 @@ public:
         {
             field.useInspectorStyle();
             field.onSelect=[this]{choose(index);};
-            field.onBegin=[this]{gesture(true);};
-            field.onEnd=field.onCancelDrag=[this]{gesture(false);};
+            field.onBegin=[this]{numericDrag=true;gesture(true);};
+            field.onEnd=field.onCancelDrag=[this]{numericDrag=false;gesture(false);};
             field.readDefault=[home]{return home;};
-            field.onValue=[this,member,lo,hi](double value,bool)
+            field.onValue=[this,member,lo,hi](double value,bool continuous)
             {
+                if (continuous && !numericDrag) return;
                 edit(index,[=](Region& r){r.*member=float(std::clamp(value,lo,hi));});
             };
             field.makeTextCommit=[this,member,lo,hi]() -> std::function<void(double)>
@@ -281,9 +294,9 @@ public:
         bind(q,&Region::q,.25,16,2);
         hz.setName("Frequency"); drive.setName("Drive"); q.setName("Q"); mix.setName("Mix");
         mix.setRange(0,100,.1);
-        mix.onDragStart=[this]{choose(index); gesture(true);};
-        mix.onDragEnd=[this]{gesture(false);};
-        mix.onValueChange=[this]{edit(index,[this](Region& r){r.mix=float(mix.getValue()*.01);});};
+        mix.onDragStart=[this]{mix.startMixDrag(); choose(index); gesture(true);};
+        mix.onDragEnd=[this]{mix.endMixDrag(); gesture(false);};
+        mix.onValueChange=[this]{if (mix.acceptsMix()) edit(index,[this](Region& r){r.mix=float(mix.getValue()*.01);});};
         percent.setJustificationType(juce::Justification::centred);
         percent.setFont(juce::Font(ui::sansFont(15.f)));
         percent.setInterceptsMouseClicks(false,false);

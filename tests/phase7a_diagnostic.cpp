@@ -7,6 +7,7 @@
  #if WFAW_DESIGN_LAB
   #include "ParameterMapping.h"
   #include "EqEditor.h"
+  #include "CreativeEditor.h"
  #endif
  #include <complex>
 #endif
@@ -389,6 +390,155 @@ juce::Component* findVisualControl(juce::Component& parent, const juce::String& 
 }
 
 #if WFAW_DESIGN_LAB
+bool historyBoundaryChecks()
+{
+    const auto fail=[](int line){ std::cerr<<"History boundary line "<<line<<'\n'; return false; };
+    std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+    const auto save=[&]
+    {
+        juce::MemoryBlock state;
+        plugin->getStateInformation(state);
+        return state;
+    };
+    const auto recall=[&](const juce::MemoryBlock& state)
+    {
+        plugin->setStateInformation(state.getData(),int(state.getSize()));
+    };
+    juce::RangedAudioParameter* gain{};
+    for (auto* p : plugin->getParameters())
+        if (auto* param=dynamic_cast<juce::RangedAudioParameter*>(p))
+        {
+            const auto id=param->getParameterID();
+            if (id=="band.01.present") param->setValueNotifyingHost(1.f);
+            if (id=="band.01.shape") param->setValueNotifyingHost(0.f);
+            if (id=="band.01.gainDb") gain=param;
+        }
+    if (!gain) return fail(__LINE__);
+    gain->setValueNotifyingHost(gain->convertTo0to1(0.f));
+    recall(save());
+    const auto base=save();
+    const auto json=clipboard::encodeText(base);
+    OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
+    auto* view=dynamic_cast<wfaw::saturation_diagnostic::Editor*>(editor.get());
+    if (!view || json.isEmpty()) return fail(__LINE__);
+    auto* back=dynamic_cast<juce::Button*>(view->findChildWithID("shared-undo"));
+    auto* ahead=dynamic_cast<juce::Button*>(view->findChildWithID("shared-redo"));
+    auto* global=dynamic_cast<Strip*>(findVisualControl(*view,"Global"));
+    auto* eqPage=dynamic_cast<juce::Button*>(findVisualControl(*view,"EQ page"));
+    wfaw::ui::EqEditor* eq{};
+    for (auto* child : view->getChildren())
+        if (auto* embedded=dynamic_cast<wfaw::ui::EqEditor*>(child)) eq=embedded;
+    if (!eq || !back || !ahead || !global || !eqPage) return fail(__LINE__);
+    eqPage->onClick();
+    auto* field=dynamic_cast<wfaw::ui::NumericField*>(eq->findChildWithID("overview-gainDb-01"));
+    if (!field || !field->isEnabled()) return fail(__LINE__);
+    struct Events final : juce::AudioProcessorParameter::Listener
+    {
+        juce::AudioProcessorParameter& parameter;
+        int starts{},ends{};
+        explicit Events(juce::AudioProcessorParameter& p):parameter(p){parameter.addListener(this);}
+        ~Events() override {parameter.removeListener(this);}
+        void parameterValueChanged(int,float) override {}
+        void parameterGestureChanged(int,bool start) override {if (start) ++starts; else ++ends;}
+    } events(*gain);
+    const auto gainIs=[&](float db){return std::abs(gain->convertFrom0to1(gain->getValue())-db)<.001f;};
+    const auto inert=[&]
+    {
+        const auto before=save();
+        back->onClick();
+        if (save()!=before || back->isEnabled() || ahead->isEnabled()) return false;
+        ahead->onClick();
+        return save()==before && !back->isEnabled() && !ahead->isEnabled();
+    };
+
+    // Finish a pending host gesture before Paste. Undo stops at its captured state.
+    field->setValueFromUser(2.);
+    field->onBegin();
+    field->setValueFromUser(5.,true);
+    if (!gainIs(5) || events.starts!=events.ends+1 || !view->pasteSettings(json)
+        || !gainIs(0) || events.starts!=events.ends) return fail(__LINE__);
+    field->setValueFromUser(8.,true);
+    field->onEnd();
+    if (!gainIs(0) || view->pasteSettings("invalid")) return fail(__LINE__);
+    back->onClick();
+    if (!gainIs(5) || back->isEnabled() || !ahead->isEnabled()) return fail(__LINE__);
+    const auto prior=save();
+    back->onClick();
+    if (save()!=prior) return fail(__LINE__);
+    ahead->onClick();
+    if (!gainIs(0) || !back->isEnabled() || ahead->isEnabled()) return fail(__LINE__);
+
+    // A same-byte host recall invalidates even a matching Paste action.
+    recall(save());
+    if (!inert()) return fail(__LINE__);
+    field->setValueFromUser(3.);
+    global->enable.onClick();
+    back->onClick();
+    if (!back->isEnabled() || !ahead->isEnabled()) return fail(__LINE__);
+    recall(base);
+    if (!inert()) return fail(__LINE__);
+    field->setValueFromUser(3.);
+    if (!view->pasteSettings(json)) return fail(__LINE__);
+    back->onClick();
+    if (!ahead->isEnabled() || !gainIs(3)) return fail(__LINE__);
+    recall(save());
+    ahead->onClick();
+    if (!gainIs(3) || !inert()) return fail(__LINE__);
+
+    // SAT-only presets remain ordinary edits. Full presets start a new boundary.
+    field->setValueFromUser(4.);
+    const auto satOnly=std::find_if(presets::library.begin(),presets::library.end(),
+        [](const auto& entry){return entry.id==presets::Id::global8;});
+    if (satOnly==presets::library.end() || satOnly->flatEq || !view->loadPreset(*satOnly))
+        return fail(__LINE__);
+    back->onClick();
+    if (!gainIs(4) || !back->isEnabled()) return fail(__LINE__);
+    ahead->onClick();
+    if (!view->loadPreset(presets::library.front()) || !gainIs(0)) return fail(__LINE__);
+    // Flat presets contain no occupied bands. Use the shared EQ output on this side.
+    const auto flat=save();
+    eq->sharedOutput().setValueFromUser(6.);
+    if (save()==flat) return fail(__LINE__);
+    global->enable.onClick();
+    back->onClick();
+    back->onClick();
+    if (save()!=flat || !ahead->isEnabled()) return fail(__LINE__);
+    back->onClick();
+    if (!gainIs(4) || back->isEnabled() || !ahead->isEnabled()) return fail(__LINE__);
+    ahead->onClick();
+    if (save()!=flat || ahead->isEnabled()) return fail(__LINE__);
+    back->onClick();
+    if (!gainIs(4) || !ahead->isEnabled()) return fail(__LINE__);
+    // A new edit after crossing discards the old full-preset Redo.
+    field->setValueFromUser(7.);
+    ahead->onClick();
+    if (!gainIs(7) || ahead->isEnabled()) return fail(__LINE__);
+
+    // Neither direction of a full restore may overwrite a host automation change.
+    if (!view->pasteSettings(json)) return fail(__LINE__);
+    gain->setValueNotifyingHost(gain->convertTo0to1(-3.f));
+    if (!inert() || !gainIs(-3) || !view->pasteSettings(json)) return fail(__LINE__);
+    back->onClick();
+    if (!gainIs(-3) || !ahead->isEnabled()) return fail(__LINE__);
+    gain->setValueNotifyingHost(gain->convertTo0to1(-6.f));
+    ahead->onClick();
+    if (!gainIs(-6) || !inert()) return fail(__LINE__);
+
+    // An external recall closes pending EQ and SAT gestures before late input.
+    field->onBegin();
+    field->setValueFromUser(8.,true);
+    global->mix.onDragStart();
+    recall(base);
+    if (!inert() || events.starts!=events.ends) return fail(__LINE__);
+    const auto restored=save();
+    field->setValueFromUser(9.,true);
+    field->onEnd();
+    global->mix.setValue(31.,juce::sendNotificationSync);
+    global->mix.onDragEnd();
+    if (save()!=restored || !inert()) return fail(__LINE__);
+    return true;
+}
+
 bool refinementChecks()
 {
     using namespace wfaw::ui;
@@ -1485,7 +1635,8 @@ int main(int argc, char**)
 #if WFAW_DESIGN_LAB
     juce::TemporaryFile profileFile(juce::String(".json"));
     juce::ScopedValueSetter<juce::File> profileScope(wfaw::ui::visualPreferenceOverride(),profileFile.getFile());
-    if (!designLabChecks() || !refinementChecks()) return 2;
+    if (!designLabChecks() || !refinementChecks() || !historyBoundaryChecks()) return 2;
+    std::cout<<"History boundaries, host recall, conflicting automation and gesture closure passed\n";
     std::cout<<"Profile 03, node hover, responsive controls and folded Global layout passed\n";
 #endif
     const bool editorPassed=diagnosticPresets();

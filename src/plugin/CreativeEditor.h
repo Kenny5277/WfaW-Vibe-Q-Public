@@ -20,6 +20,10 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     Port& port;
     std::atomic<unsigned>& active;
     juce::UndoManager history;
+    // At most one full-state action, isolated from edits tied to a specific restore revision.
+    std::unique_ptr<juce::UndoManager> boundary;
+    juce::MemoryBlock expectedState;
+    bool restoring{};
     Appearance look;
     juce::TooltipWindow tips{this,500};
     RegionGraph graph;
@@ -79,6 +83,8 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
     void gesture(bool start) { group=first=start; }
     void modify(auto action)
     {
+        const bool dragging=group;
+        if (restoring || !equalizer.syncHistory() || (dragging && !group)) return;
         const auto old=port.saved().settings;
         auto next=old;
         action(next);
@@ -108,12 +114,70 @@ class Editor final : public juce::AudioProcessorEditor, private juce::Timer
         buildLabel.setVisible(false);
         version.setText(text,silent);
     }
+    void restored()
+    {
+        // Called synchronously on the message thread for every observed revision change,
+        // including a host recall with identical bytes. Never carry ordinary edits across it.
+        history.clearUndoHistory();
+        boundary.reset();
+        expectedState.reset();
+        gesture(false);
+        graph.cancelDrag();
+        master.cancelMixDrag();
+        regionMix.cancelMixDrag();
+        for (auto& strip : strips) strip.cancelEdits();
+        undo.setEnabled(false);
+        redo.setEnabled(false);
+    }
+    bool fullState(auto operation, bool replay=false)
+    {
+        if (restoring || !equalizer.prepareHistory()) return false;
+        const auto revision=equalizer.syncHistory();
+        if (!revision) return false;
+        juce::ScopedValueSetter<bool> guard(restoring,true);
+        // Keep the action alive locally while restored() invalidates both histories.
+        auto action=replay ? std::move(boundary) : std::make_unique<juce::UndoManager>();
+        if (!action) return false;
+        if (replay)
+        {
+            juce::MemoryBlock live;
+            owner.getStateInformation(live);
+            if (live!=expectedState || equalizer.syncHistory()!=revision)
+            {
+                message("State changed");
+                return false;
+            }
+        }
+        if (!operation(*action)) return false;
+        const auto after=equalizer.syncHistory();
+        if (!after || *after!=*revision+1)
+            return !replay && after==revision && !action->canUndo(); // identical settings
+        juce::MemoryBlock applied;
+        owner.getStateInformation(applied);
+        if (!applied.getSize() || equalizer.syncHistory()!=after) return false;
+        expectedState=std::move(applied);
+        boundary=std::move(action);
+        equalizer.refreshHistoryView();
+        return true;
+    }
+    void pruneRedo()
+    {
+        // A new edit after undoing the full restore starts a different branch.
+        if (boundary && boundary->canRedo() && (history.canUndo() || history.canRedo()))
+            boundary.reset();
+    }
     void navigation(bool forward)
     {
-        if (!equalizer.prepareHistory()) return;
+        if (restoring || !equalizer.prepareHistory()) return;
         gesture(false);
-        if (forward) history.redo();
-        else history.undo();
+        pruneRedo();
+        if (forward ? history.canRedo() : history.canUndo())
+        {
+            if (forward) history.redo();
+            else history.undo();
+        }
+        else if (boundary && (forward ? boundary->canRedo() : boundary->canUndo()))
+            fullState([forward](auto& step){ return forward ? step.redo() : step.undo(); },true);
         equalizer.refreshHistoryView();
         refresh();
     }
@@ -201,7 +265,7 @@ public:
          port(controls),active(quality)
     {
         equalizer.sharedBypass().setWantsKeyboardFocus(true);
-        equalizer.attachHistory(&history,[this](bool forward){ navigation(forward); });
+        equalizer.attachHistory(&history,[this](bool forward){ navigation(forward); },[this]{restored();});
         addAndMakeVisible(*eq);
         for (auto* c : std::initializer_list<juce::Component*>{&brand,&buildLabel,&version,&copy,&paste,&undo,&redo,
              &eqTab,&satTab,&eqOff,&satOff,&masterLabel,&master,&held,&comp,&match,&outputLabel,
@@ -259,16 +323,16 @@ public:
         regionMix.setName("Selected region Mix");
         regionMix.fontRole=Key::contextType;
         regionMix.setRange(0,100,.1);
-        regionMix.onDragStart=[this]{gesture(true);};
-        regionMix.onDragEnd=[this]{gesture(false);};
+        regionMix.onDragStart=[this]{regionMix.startMixDrag(); gesture(true);};
+        regionMix.onDragEnd=[this]{regionMix.endMixDrag(); gesture(false);};
         regionMix.onValueChange=[this]
         {
-            region(selected,[this](Region& r){r.mix=float(regionMix.getValue()*.01);});
+            if (regionMix.acceptsMix()) region(selected,[this](Region& r){r.mix=float(regionMix.getValue()*.01);});
         };
         master.setDoubleClickReturnValue(true,100);
-        master.onDragStart=[this]{gesture(true);};
-        master.onDragEnd=[this]{gesture(false);};
-        master.onValueChange=[this]{modify([&](auto& s){s.masterMix=unsigned(std::lround(10*master.getValue()));});};
+        master.onDragStart=[this]{master.startMixDrag(); gesture(true);};
+        master.onDragEnd=[this]{master.endMixDrag(); gesture(false);};
+        master.onValueChange=[this]{if (master.acceptsMix()) modify([&](auto& s){s.masterMix=unsigned(std::lround(10*master.getValue()));});};
         undo.setComponentID("shared-undo");
         redo.setComponentID("shared-redo");
         undo.onClick=[this]{navigation(false);};
@@ -283,8 +347,7 @@ public:
         };
         paste.onClick=[this]
         {
-            equalizer.finishPendingWheel();
-            const bool ok=clipboard::paste(owner,history,juce::SystemClipboard::getTextFromClipboard());
+            const bool ok=pasteSettings(juce::SystemClipboard::getTextFromClipboard());
             message(ok ? "Pasted" : "Invalid paste");
             if (ok) selectEnabled();
             else refresh();
@@ -400,6 +463,22 @@ public:
         startTimerHz(30);
     }
 
+    bool pasteSettings(const juce::String& text)
+    {
+        auto next=clipboard::decodeText(text);
+        return next && fullState([&](auto& step)
+        {
+            return clipboard::apply(owner,step,std::move(*next),"Paste diagnostic settings");
+        });
+    }
+    bool loadPreset(const presets::Entry& entry)
+    {
+        const auto load=[&](auto& manager){return presets::load(owner,port,manager,entry);};
+        if (entry.flatEq) return fullState(load);
+        if (restoring || !equalizer.prepareHistory()) return false;
+        gesture(false);
+        return load(history);
+    }
     ~Editor() override
     {
         stopTimer();
@@ -658,7 +737,7 @@ private:
         {
             if (const auto id=preset.getSelectedId())
             {
-                presets::load(owner,port,history,presets::library[std::size_t(id-1)]);
+                loadPreset(presets::library[std::size_t(id-1)]);
                 preset.setSelectedId(0,silent);
                 selectEnabled();
             }
@@ -669,7 +748,8 @@ private:
         {
             if (const auto id=bulk.getSelectedId())
             {
-                presets::bulk(owner,port,history,selected,presets::Field(id-1));
+                if (!restoring && equalizer.prepareHistory())
+                    presets::bulk(owner,port,history,selected,presets::Field(id-1));
                 bulk.setSelectedId(0,silent);
                 refresh();
             }
@@ -695,8 +775,9 @@ private:
         version.setVisible(feedback>0);
         buildLabel.setVisible(feedback==0);
         if (!feedback) version.setText({},silent);
-        undo.setEnabled(history.canUndo());
-        redo.setEnabled(history.canRedo());
+        pruneRedo();
+        undo.setEnabled(history.canUndo() || (boundary && boundary->canUndo()));
+        redo.setEnabled(history.canRedo() || (boundary && boundary->canRedo()));
         eqOff.setToggleState(!prefs.eqBypass,silent);
         satOff.setToggleState(!s.neutral,silent);
         const auto sectionColour=[](bool on){return juce::Colour(on ? 0xff9ad65d : 0xff77777c);};

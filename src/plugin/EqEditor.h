@@ -682,10 +682,17 @@ public:
     }
     juce::ToggleButton& sharedBypass() { return bypass; }
     NumericField& sharedOutput() { return outputGainField; }
-    void attachHistory(juce::UndoManager* manager, std::function<void(bool)> navigate)
+    void attachHistory(juce::UndoManager* manager, std::function<void(bool)> navigate,
+                       std::function<void()> restored = {})
     {
         edits.sharedHistory = manager;
         navigateHistory = std::move(navigate);
+        historyRestored = std::move(restored);
+    }
+    std::optional<std::uint64_t> syncHistory()
+    {
+        if (!readCurrent()) return {};
+        return snapshot->revision;
     }
     void finishPendingWheel()
     {
@@ -1889,6 +1896,9 @@ private:
         };
         control.onValue = [this, getParameter](double value, bool continuous)
         {
+           #if WFAW_SATURATION_CANDIDATES
+            if (continuous && !sliderDrag) { refresh(); return; }
+           #endif
             if (!continuous) sliderCanceled = false;
             if (!sliderCanceled) change(getParameter(), static_cast<float>(value), continuous);
             else refresh(); // a late mouse event must not reseed the next wheel/edit value
@@ -2570,8 +2580,14 @@ private:
             gain.hideTextBox(true);
             q.hideTextBox(true);
         }
+       #if WFAW_SATURATION_CANDIDATES
+        const bool restored = snapshot && next->revision != snapshot->revision;
+       #endif
         edits.synchronize(next->revision);
         snapshot = next;
+       #if WFAW_SATURATION_CANDIDATES
+        if (restored && historyRestored) historyRestored();
+       #endif
         if (graphDragSource)
             for (std::size_t i = 0; i < slots.size(); ++i)
                 if (selected.test(i) && snapshot->targets.bands[i].present)
@@ -4234,6 +4250,7 @@ private:
     EditorEdits edits;
    #if WFAW_SATURATION_CANDIDATES
     std::function<void(bool)> navigateHistory;
+    std::function<void()> historyRestored;
     std::uint64_t paintedSerial{};
    #endif
     analysis::TapRing<>& tap;
