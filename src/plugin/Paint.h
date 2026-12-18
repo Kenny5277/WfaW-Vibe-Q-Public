@@ -6,13 +6,13 @@ namespace wfaw::saturation_diagnostic {
 struct Palette
 {
     const char* name;
-    juce::uint32 red, blue, third;
+    juce::uint32 red, blue, third, rect{0xff21d6c1u}, fuzz{0xffff80b8u};
     juce::Colour ink(saturation::Model model) const
     {
         using saturation::Model;
         return juce::Colour(model==Model::tape8 ? red : model==Model::tape9 ? blue :
-                            model==Model::symmetric ? third : model==Model::rect ? 0xff21d6c1u :
-                            model==Model::fuzz ? 0xffff80b8u : 0xffbcbcc3u);
+                            model==Model::symmetric ? third : model==Model::rect ? rect :
+                            model==Model::fuzz ? fuzz : 0xffbcbcc3u);
     }
 };
 inline constexpr std::array palettes{
@@ -21,7 +21,8 @@ inline constexpr std::array palettes{
     Palette{"Sunset",0xfff06255,0xfff0be38,0xff8c4bcb},
     Palette{"Modern Spectral",0xffe34781,0xff428df5,0xff8dce45},
     Palette{"Primary Paintbox",0xffeb493d,0xff3879ed,0xfff1c83c},
-    Palette{"Expressionist",0xfff28b32,0xff4976ed,0xffa547db}
+    Palette{"Expressionist",0xfff28b32,0xff4976ed,0xffa547db},
+    Palette{"Analog Pigments",0xffe47b42,0xff648acb,0xffc7ae66,0xff45b8a2,0xffba77c9}
 };
 
 // User-wide cosmetic defaults. Only explicit button clicks write a preference.
@@ -52,6 +53,7 @@ struct Appearance
     }
     Appearance()
     {
+        if (!file("palette.txt").existsAsFile()) { palette=6; return; }
         const int index=read("palette.txt");
         if (index>=0 && index<int(palettes.size())) palette=unsigned(index);
     }

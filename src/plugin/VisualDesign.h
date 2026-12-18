@@ -14,7 +14,7 @@ namespace wfaw::ui
 {
 enum class VisualKey
 {
-    face, weight, typeScale, headerType, toolbarType, contextType, panelType, valueType, axisType, headerHeight, toolbarHeight, panelHeight, padding, lineSpacing, controlSpacing, globalWidth, graphGap, dot, checkbox, swatch, slider, caret, background, separator, highlight, grid, node, ring, ringGap, ringInk, cloud, ribbon, globalGap, palette, count
+    face, weight, typeScale, headerType, toolbarType, contextType, panelType, valueType, axisType, headerHeight, toolbarHeight, panelHeight, padding, lineSpacing, controlSpacing, globalWidth, graphGap, dot, checkbox, swatch, slider, caret, background, separator, highlight, grid, node, ring, ringGap, ringInk, cloud, ribbon, globalGap, palette, dockHeight, responseFill, falloff, emphasis, count
 };
 
 struct VisualField
@@ -46,7 +46,7 @@ inline constexpr std::array visualFields{
     VisualField{"Layout", "graphGap", "Gap above panels", 0, 16, 0, " px"},
     VisualField{"Controls", "dot", "Activation indicators", 80, 145, 100, "%"},
     VisualField{"Controls", "checkbox", "Checkboxes", 13, 23, 17, " px"},
-    VisualField{"Controls", "swatch", "Algorithm swatches", 8, 19, 11, " px"},
+    VisualField{"Controls", "swatch", "Pigment diameter", 8, 19, 11, " px"},
     VisualField{"Controls", "slider", "Mix and Amount bars", 2, 9, 4, " px"},
     VisualField{"Controls", "caret", "Disclosure carets", 65, 180, 100, "%"},
     VisualField{"Appearance", "background", "Background shade", -8, 35, 0, " level"},
@@ -60,7 +60,11 @@ inline constexpr std::array visualFields{
     VisualField{"Saturation", "cloud", "Cloud opacity", 0, 100, 56, "%"},
     VisualField{"Saturation", "ribbon", "Ribbon intensity", 0, 130, 100, "%"},
     VisualField{"Saturation", "globalGap", "Global padding", 0, 20, 0, " px extra"},
-    VisualField{"Saturation", "palette", "Algorithm palette", 0, 5, 0, "palette"}
+    VisualField{"Saturation", "palette", "Algorithm palette", 0, 6, 0, "palette"},
+    VisualField{"Renaissance", "dockHeight", "Dynamics height", 52, 94, 64, " px"},
+    VisualField{"Renaissance", "responseFill", "Band fill opacity", 0, 35, 11, "%"},
+    VisualField{"Renaissance", "falloff", "Cloud falloff", 70, 180, 100, "%"},
+    VisualField{"Renaissance", "emphasis", "Selected node size", 100, 130, 115, "%"}
 };
 static_assert(visualFields.size() == static_cast<std::size_t>(VisualKey::count));
 
@@ -86,6 +90,25 @@ inline constexpr char developmentSlot[] = "B";
 inline constexpr char developmentSlot[] = "";
 #endif
 
+inline constexpr VisualDesign renaissanceDesign = []
+{
+    VisualDesign result;
+    const auto set = [&](VisualKey key, int value) { result.values[static_cast<std::size_t>(key)] = value; };
+    set(VisualKey::headerHeight, 58);
+    set(VisualKey::toolbarHeight, 36);
+    set(VisualKey::panelHeight, 10);
+    set(VisualKey::lineSpacing, 2);
+    set(VisualKey::globalWidth, 16);
+    set(VisualKey::palette, 6);
+    set(VisualKey::swatch, 13);
+    set(VisualKey::grid, 82);
+    set(VisualKey::cloud, 54);
+    set(VisualKey::ringInk, 0);
+    set(VisualKey::axisType, -1);
+    set(VisualKey::toolbarType, 1);
+    return result;
+}();
+
 inline constexpr VisualDesign profile03 = []
 {
     VisualDesign result;
@@ -93,7 +116,8 @@ inline constexpr VisualDesign profile03 = []
     result.values = {0, 1, 130, 2, 2, 3, -2, 1, -2,
                      57, 38, 16, 0, 2, 3, 16, 0,
                      93, 17, 15, 6, 129,
-                     -8, 158, 60, 88, 83, 190, 3, 2, 61, 130, 7, 1};
+                     -8, 158, 60, 88, 83, 190, 3, 2, 61, 130, 7, 1,
+                     64, 11, 100, 115};
     return result;
 }();
 #if WFAW_DESIGN_LAB
@@ -114,7 +138,11 @@ inline const VisualDesign& visualDesign(const juce::Component& component)
 #else
     (void)component;
 #endif
+   #if WFAW_SATURATION_CANDIDATES
+    return renaissanceDesign;
+   #else
     return baselineDesign;
+   #endif
 }
 
 inline juce::String visualSans()
@@ -130,9 +158,11 @@ inline juce::Font visualFont(const juce::Component& component, float size, Visua
                             int style = juce::Font::bold, float available = 100.f)
 {
     const auto& design = visualDesign(component);
+   #if !WFAW_SATURATION_CANDIDATES
     if (design.get(role)==0 && design.get(VisualKey::face)==0 && design.get(VisualKey::weight)==0 &&
         design.get(VisualKey::typeScale)==100)
         return juce::Font(juce::FontOptions(visualSans(),size,style));
+   #endif
     const auto face = design.get(VisualKey::face);
     const auto weight = design.get(VisualKey::weight);
     auto family = face == 1 ? juce::String("Arial") : face == 2 ? juce::String("Verdana") : visualSans();
@@ -211,6 +241,47 @@ inline int visualPanelRow(const VisualDesign& style)
     // At default zoom this preserves the native 19 px row. Large fonts gain space before clipping.
     const auto size = (17.f + float(style.get(VisualKey::valueType))) * style.ratio(VisualKey::typeScale);
     return std::max(19, juce::roundToInt(std::min(25.f, size) + 2.f)) + style.get(VisualKey::lineSpacing);
+}
+
+// The tile is smaller than the hit rectangle. Activation never depends on panel focus.
+inline void paintActivation(juce::Graphics& g, const juce::Button& button, juce::Colour ink, bool hover)
+{
+    const auto& style = visualDesign(button);
+    const auto box = button.getLocalBounds().toFloat().reduced(1.f);
+    const auto scale = style.ratio(VisualKey::dot);
+    const auto tile = box.withSizeKeepingCentre(std::min(box.getWidth(), (button.getButtonText().length()>2 ? 76.f : 36.f)*scale),
+                                               std::min(box.getHeight(), 26.f*scale));
+    const auto on = button.getToggleState();
+    g.setColour(on ? ink : juce::Colour(0xff30363b));
+    g.fillRoundedRectangle(tile, 4.f);
+    if (hover || button.hasKeyboardFocus(false))
+    {
+        g.setColour(juce::Colour(0xfff9efce));
+        g.drawRoundedRectangle(tile, 4.f, 1.3f);
+    }
+    g.setColour(on ? juce::Colour(0xff090b0c) : juce::Colour(0xffbec6cb));
+    g.setFont(fitVisualText(visualFont(button, 17.f, VisualKey::panelType, juce::Font::bold, tile.getHeight()-2.f),
+                            button.getButtonText(), int(tile.getWidth())-5));
+    g.drawText(button.getButtonText(), tile, juce::Justification::centred, false);
+}
+
+inline void paintPanel(juce::Graphics& g, juce::Rectangle<int> bounds, const VisualDesign& style,
+                       juce::Colour ink, bool active, bool selected)
+{
+    const auto card = bounds.toFloat().reduced(1.5f, 1.f);
+    const auto base = visualShade(juce::Colour(0xff111416), style.get(VisualKey::background));
+    g.setColour(selected ? base.interpolatedWith(ink, (active ? .13f : .07f)*style.ratio(VisualKey::highlight)) : base);
+    g.fillRoundedRectangle(card, 6.f);
+    if (selected)
+    {
+        g.setColour(ink.withAlpha(active ? .59f : .38f));
+        g.drawRoundedRectangle(card, 6.f, 1.f);
+    }
+}
+
+inline float nodeDiameter(const VisualDesign& style, bool selected)
+{
+    return std::clamp(19.f*style.ratio(VisualKey::node)*(selected ? style.ratio(VisualKey::emphasis) : 1.f), 15.f, 26.f);
 }
 
 class VisualToggle : public juce::ToggleButton

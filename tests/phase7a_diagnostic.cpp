@@ -483,6 +483,29 @@ bool refinementChecks()
     eq->mouseEnter(event(*eq,point));
     if (!click("Saturation page") || eq->hoverNode()) return fail(__LINE__);
 
+    const auto control=[&](const char* id){return dynamic_cast<juce::Button*>(eq->findChildWithID(id));};
+    auto* disclosure=control("dynamic-expand");
+    auto* selectOne=control("slot-01");
+    auto* selectTwo=control("slot-02");
+    auto* dyn=control("overview-dynamics-01");
+    auto* enable=control("overview-enable-01");
+    auto* grab=control("analyzer-grab");
+    auto* phones=control("audition-mode");
+    const auto* detector=eq->findChildWithID("dynamic-detector");
+    if (!disclosure || !selectOne || !selectTwo || !dyn || !enable || !detector ||
+        !grab || !phones || !click("EQ page") || !grab->isVisible() || !phones->isVisible()) return fail(__LINE__);
+    selectTwo->onClick();
+    if (!selectTwo->getToggleState() || enable->getToggleState() || !dyn->getToggleState()) return fail(__LINE__);
+    dyn->onClick();
+    if (dyn->getToggleState() || !dyn->isVisible() || dyn->getTooltip().isEmpty() ||
+        !selectTwo->getToggleState() || detector->isVisible() || enable->getToggleState()) return fail(__LINE__);
+    enable->onClick();
+    dyn->onClick();
+    if (!selectTwo->getToggleState() || selectOne->getToggleState() || !dyn->getToggleState() ||
+        !enable->getToggleState() || detector->isVisible()) return fail(__LINE__);
+    selectOne->onClick();
+    if (!click("Saturation page")) return fail(__LINE__);
+
     std::array<Strip*,8> regions{};
     for (unsigned i=0;i<8;++i)
     {
@@ -491,7 +514,7 @@ bool refinementChecks()
     }
     auto extreme=profile03;
     for (std::size_t i=0;i<visualFields.size();++i) extreme.values[i]=visualFields[i].maximum;
-    for (const auto& design : {profile03,extreme})
+    for (const auto& design : {renaissanceDesign,profile03,extreme})
     {
         lab->apply(design);
         for (const bool show : {false,true})
@@ -500,6 +523,12 @@ bool refinementChecks()
             for (const auto size : {juce::Point{800,574},juce::Point{960,663},juce::Point{1260,663},juce::Point{1800,1034}})
             {
                 editor->setSize(size.x,size.y);
+                for (const auto* key : {"Quality 1","Quality 2","Quality 4","Quality 8","Quality 16","Quality 32"})
+                {
+                    auto* factor=findVisualControl(*editor,key);
+                    if (!factor || !factor->isVisible() || factor->getWidth()<26 || factor->getHeight()<17 ||
+                        !editor->getLocalBounds().contains(factor->getBounds())) return fail(__LINE__);
+                }
                 if (badge->getWidth()<100 || feedback->getWidth()<90 || held->getWidth()<200 ||
                     !held->getText().startsWith("Held ") || !click("EQ page")) return fail(__LINE__);
                 const auto* status=dynamic_cast<juce::Label*>(eq->findChildWithID("auto-gain-status"));
@@ -515,13 +544,39 @@ bool refinementChecks()
                 for (const auto* suffix : {"01","02"})
                 {
                     const auto id=juce::String(suffix);
-                    auto* dyn=dynamic_cast<juce::Button*>(eq->findChildWithID("overview-dynamics-"+id));
+                    auto* indicator=dynamic_cast<juce::Button*>(eq->findChildWithID("overview-dynamics-"+id));
                     const auto* slot=eq->findChildWithID("slot-"+id);
                     const auto* placement=eq->findChildWithID("overview-placement-"+id);
-                    if (!dyn || !slot || !placement || !dyn->isVisible() || dyn->getButtonText()!="DYN" ||
-                        dyn->getWidth()<30 || slot->getRight()>dyn->getX() || dyn->getBounds().intersects(placement->getBounds()))
+                    if (!indicator || !slot || !placement || !indicator->isVisible() || indicator->getButtonText()!="DYN" ||
+                        indicator->getWidth()<30 || slot->getRight()>indicator->getX() || indicator->getBounds().intersects(placement->getBounds()) ||
+                        indicator->getY()!=placement->getBottom() || indicator->getHeight()<19)
                         return fail(__LINE__);
                 }
+                juce::MemoryBlock beforeDock,afterDock;
+                processor->getStateInformation(beforeDock);
+                const auto beforeY=disclosure->getY();
+                const auto nodeBefore=eq->nodeCentre(0);
+                disclosure->onClick();
+                const auto bounds=eq->visibleInspectorBounds();
+                if (bounds.getHeight()!=design.get(VisualKey::dockHeight) || bounds.getBottom()>beforeY ||
+                    !(eq->nodeCentre(0).y<nodeBefore.y) || !selectOne->getToggleState()) return fail(__LINE__);
+                std::vector<juce::Rectangle<int>> boxes;
+                for (auto id : {"inspector-band-enable","context-placement","inspector-frequency","inspector-gain",
+                                "inspector-q","dynamic-range","dynamic-detector","dynamic-threshold","dynamic-attack",
+                                "dynamic-release","dynamic-learn","dynamic-source-internal","dynamic-source-external",
+                                "dynamic-direction-above","dynamic-direction-below"})
+                {
+                    const auto* component=eq->findChildWithID(id);
+                    if (!component || !component->isVisible() || component->getBounds().isEmpty() ||
+                        !bounds.contains(component->getBounds())) return fail(__LINE__);
+                    for (const auto& other : boxes)
+                        if (other.intersects(component->getBounds())) return fail(__LINE__);
+                    boxes.push_back(component->getBounds());
+                }
+                disclosure->onClick();
+                processor->getStateInformation(afterDock);
+                if (beforeDock!=afterDock || !dyn->getToggleState() || detector->isVisible() ||
+                    !eq->visibleInspectorBounds().isEmpty() || eq->nodeCentre(0)!=nodeBefore) return fail(__LINE__);
                 if (!click("Saturation page") || !click("Fold inactive regions")) return fail(__LINE__);
                 for (const unsigned count : {0u,1u,3u,8u})
                 {
@@ -529,15 +584,14 @@ bool refinementChecks()
                         if (regions[i]->active!=(i<count)) regions[i]->enable.onClick();
                     if (!global->isVisible() || global->mix.getWidth()>200 || global->getWidth()<160 ||
                         !editor->getLocalBounds().contains(global->getBounds())) return fail(__LINE__);
-                    const bool compact=global->compact.isVisible();
-                    if (compact && (global->compact.getWidth()<100 ||
-                        global->compact.getNumItems()!=int(wfaw::saturation::modelCount))) return fail(__LINE__);
+                    if (!global->compact.isVisible() || global->compact.getWidth()<100 ||
+                        global->compact.getNumItems()!=int(wfaw::saturation::modelCount)) return fail(__LINE__);
                     for (unsigned j=0;j<musicalNames.size();++j)
                     {
                         const auto& b=global->swatches[j];
-                        if (b.getButtonText()!=musicalNames[j] || b.isVisible()==compact ||
-                            (!compact && b.getWidth()<48) || (compact &&
-                            global->compact.getItemText(int(j))!=musicalNames[j])) return fail(__LINE__);
+                        if (b.getButtonText()!=musicalNames[j] || !b.isVisible() || !b.pigment ||
+                            b.getWidth()<20 || b.getHeight()<22 || b.getTooltip()!=musicalNames[j] ||
+                            global->compact.getItemText(int(j))!=musicalNames[j]) return fail(__LINE__);
                     }
                     for (unsigned i=0;i<8;++i)
                     {
@@ -566,7 +620,7 @@ bool designLabChecks()
     auto plugin = std::unique_ptr<juce::AudioProcessor>(createPluginFilter());
     OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor) return fail(__LINE__);
-    // All six palettes: test actual rounded JUCE Colours, not ideal floats.
+    // All palettes: test actual rounded JUCE Colours, not ideal floats.
     for (const auto& palette : palettes)
         for (const auto model : musicalModels)
         {
@@ -619,13 +673,13 @@ bool designLabChecks()
   }
 })json");
     if (!expectedProfile || *expectedProfile!=profile03 ||
-        original!=(developmentSlot[0] ? profile03 : baselineDesign)) return fail(__LINE__);
+        original!=renaissanceDesign) return fail(__LINE__);
     const auto encoded = exportVisualDesign(original);
     if (importVisualDesign(encoded) != original || importVisualDesign("{}")) return fail(__LINE__);
     auto object = juce::JSON::parse(encoded);
-    object.getDynamicObject()->setProperty("version",2);
+    object.getDynamicObject()->setProperty("version",3);
     if (importVisualDesign(juce::JSON::toString(object))) return fail(__LINE__);
-    object.getDynamicObject()->setProperty("version",1);
+    object.getDynamicObject()->setProperty("version",2);
     object.getDynamicObject()->getProperty("visual").getDynamicObject()->setProperty("cloud", 101);
     if (importVisualDesign(juce::JSON::toString(object))) return fail(__LINE__);
     juce::MemoryBlock before, after;
@@ -640,7 +694,7 @@ bool designLabChecks()
     auto* open=dynamic_cast<juce::TextButton*>(findVisualControl(*editor,"Design Lab"));
     if (!lab || !graph || !typography || !header || !eqPage || !satPage || !open || lab->isVisible()) return fail(__LINE__);
     if (!lab->apply) return fail(__LINE__);
-    lab->apply(baselineDesign);
+    lab->apply(renaissanceDesign);
     const auto baselineGraph=graph->getBounds();
     open->onClick();
     editor->setSize(800,574);
@@ -699,12 +753,12 @@ bool designLabChecks()
     juce::TextButton* reset{};
     for (auto* child : lab->getChildren())
         if (auto* button=dynamic_cast<juce::TextButton*>(child);
-            button && button->getButtonText()=="Reset to 7D.3 Defaults")
+            button && button->getButtonText()=="Reset to Renaissance Defaults")
             reset=button;
     if (!reset || !reset->onClick) return fail(__LINE__);
     reset->onClick();
     graph=dynamic_cast<RegionGraph*>(findVisualControl(*editor,"Saturation regions"));
-    if (!graph || graph->getBounds()!=baselineGraph || visualDesign(*editor)!=baselineDesign) return fail(__LINE__);
+    if (!graph || graph->getBounds()!=baselineGraph || visualDesign(*editor)!=renaissanceDesign) return fail(__LINE__);
     plugin->getStateInformation(after);
     if (after!=before) return fail(__LINE__);
 
@@ -806,7 +860,7 @@ bool diagnosticPresets()
     OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
     if (!editor || !editor->getConstrainer() || editor->getWidth() != 960 || editor->getHeight() != 663) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
 #if WFAW_SATURATION_CANDIDATES
-    if (juce::String(wfaw::build::phase) != "7E.5" || juce::String(wfaw::build::milestone) != "Real-Time Oversampling Switching")
+    if (juce::String(wfaw::build::phase) != "8E" || juce::String(wfaw::build::milestone) != "Renaissance")
         return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     const auto symmetric = presets::make(presets::Id::globalSymmetric, 4);
     auto expectedSymmetric = presets::make(presets::Id::global8, 4);
@@ -909,12 +963,14 @@ bool diagnosticPresets()
     if (!prefsOff || !prefsOff->eqBypass || plugin->getBypassParameter()->getValue()!=0.f) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     if (!press("Advanced",true) || !find("Quality 8")->isVisible() ||
         !press("Bypass EQ",false) || !press("Bypass Sat",true) || !readback().neutral ||
-        !press("Bypass Sat",false) || !press("Quality 8",true) || readback().level!=3 || !press("Advanced",false) || find("Quality 8")->isVisible()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+        !press("Bypass Sat",false) || !press("Quality 8",true) || readback().level!=3 || !press("Advanced",false) || !find("Quality 8")->isVisible()) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
     if (readback().regions[8].enabled) strip(8)->enable.onClick();
     strip(1)->number.onClick();
     strip(8)->enable.onClick();
-    if (!strip(8)->selected || !readback().regions[8].enabled ||
-        !press("Region Tanh",true) || readback().regions[8].model!=saturation::Model::symmetric) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    if (!strip(1)->selected || strip(8)->selected || !readback().regions[8].enabled) return false;
+    strip(8)->number.onClick();
+    strip(8)->swatches[2].onClick();
+    if (!strip(8)->selected || readback().regions[8].model!=saturation::Model::symmetric) return false;
     if (!press("Collapse saturation panels",true) || !press("Region RECT",true) ||
         readback().regions[8].model!=Model::rect || !press("Region FUZZ",true) ||
         readback().regions[8].model!=Model::fuzz || !press("Region Tanh",true) ||
@@ -941,9 +997,26 @@ bool diagnosticPresets()
     if (!press("EQ page",true) || graph->isVisible() || find("Master Saturation Mix")->isVisible() ||
         !press("Bypass Sat",true) || graph->isVisible() || !readback().neutral ||
         !press("Bypass Sat",false) || !press("Saturation page",true) || !graph->isVisible()) return false;
+    if (palettes.back().ink(Model::tape8).getARGB()!=0xffe47b42u ||
+        palettes.back().ink(Model::tape9).getARGB()!=0xff648acbu ||
+        palettes.back().ink(Model::symmetric).getARGB()!=0xffc7ae66u ||
+        palettes.back().ink(Model::rect).getARGB()!=0xff45b8a2u ||
+        palettes.back().ink(Model::fuzz).getARGB()!=0xffba77c9u) return false;
     for (const auto& theme : palettes)
         for (auto a : musicalModels) for (auto b : musicalModels)
             if (a!=b && theme.ink(a)==theme.ink(b)) return (std::cerr << "Editor check failed on line " << __LINE__ << std::endl, false);
+    for (float q : {.25f,.5f,1.f,4.f,16.f})
+    {
+        float priorWeight=0.f;
+        for (int step=0;step<=100;++step)
+        {
+            const float m=float(step)/100.f;
+            const auto weight=cloudWeight(m,q,1.f);
+            if (weight<priorWeight || weight>m*m || (step==100 && weight!=1.f)) return false;
+            priorWeight=weight;
+        }
+    }
+    if (cloudWeight(.5f,.25f,1.f)>=.1f || cloudWeight(.8f,.25f,1.f)<=.25f) return false;
     graph->appearance(0,false);
     Settings overlap;
     overlap.regions[1]={1000,1,12,1,saturation::Model::tape8,routing::Placement::stereo,true};
@@ -975,7 +1048,7 @@ bool diagnosticPresets()
         for (auto name : {
 #if WFAW_SATURATION_CANDIDATES
                           "Saturation regions","Global","Region 1","Region 8","Collapse saturation panels","Master Saturation Mix",
-                          "Region Tape 8","Region Tape 9","Region Tanh","Region RECT","Region FUZZ","Pre","Post","Bypass EQ","Bypass Sat"
+                          "Quality 1","Quality 2","Quality 4","Quality 8","Quality 16","Quality 32","Pre","Post","Bypass EQ","Bypass Sat"
 #else
                           "Diagnostic presets","Requested oversampling quality",
                           "Copy selected stage setting to all enabled stages, including Global",
@@ -1350,6 +1423,28 @@ int main(int argc, char**)
         settings.settings.regions[5]={780.f,2.f,6.f,.5f,wfaw::saturation::Model::symmetric,wfaw::routing::Placement::side,true};
 #endif
         if (!configure(*plugin, settings)) return 3;
+#if WFAW_DESIGN_LAB
+        // Explicit settings for captures only. Do not change factory or migration defaults.
+        const auto write=[&](const juce::String& id,float value)
+        {
+            for (auto* entry : plugin->getParameters())
+                if (auto* p=dynamic_cast<juce::RangedAudioParameter*>(entry); p && p->getParameterID()==id)
+                {
+                    p->setValueNotifyingHost(p->convertTo0to1(value));
+                    return true;
+                }
+            return false;
+        };
+        const float gains[]{2.4f,-3.6f,7.1f,0.f,-6.1f,3.2f,.2f,2.f};
+        for (int i=0;i<8;++i)
+        {
+            const auto prefix="band.0"+juce::String(i+1)+".";
+            if (!write(prefix+"gainDb",gains[i]) || !write(prefix+"shape",i==0 ? 1.f : i==7 ? 2.f : 0.f))
+                return 3;
+        }
+        if (!write("band.03.dynamicEnabled",1.f) || !write("band.03.dynamicRangeDb",-6.f) ||
+            !write("band.03.dynamicThresholdDb",-24.f)) return 3;
+#endif
         plugin->prepareToPlay(48000., 127);
         OwnedEditor editor(plugin->createEditorAndMakeActive(),EditorCloser{plugin.get()});
 #if WFAW_SATURATION_CANDIDATES
@@ -1408,7 +1503,63 @@ int main(int argc, char**)
             || !capturePage("Collapse saturation panels",".collapsed.png")
             || !capturePage("Collapse saturation panels",".restored.png")
             || !capturePage("Fold inactive regions",".all-restored.png")) return 3;
+       #if WFAW_DESIGN_LAB
+        const auto capture=[&](const char* suffix,int w,int h,float scale=1.f)
+        {
+            editor->setSize(w,h);
+            const auto start=juce::Time::getMillisecondCounterHiRes();
+            const auto page=editor->createComponentSnapshot(editor->getLocalBounds(),true,scale);
+            const auto ms=juce::Time::getMillisecondCounterHiRes()-start;
+            std::cout<<"Native editor snapshot "<<suffix<<" "<<page.getWidth()<<"x"<<page.getHeight()
+                     <<" paint_ms="<<ms<<'\n';
+            juce::FileOutputStream dest{juce::File(screenshot+suffix)};
+            return page.getWidth()==juce::roundToInt(w*scale) && page.getHeight()==juce::roundToInt(h*scale)
+                && dest.openedOk() && juce::PNGImageFormat{}.writeImageToStream(page,dest);
+        };
+        if (!capture(".sat-min.png",800,574) || !capture(".sat-wide.png",1480,900)) return 3;
+        editor->setSize(960,663);
+       #endif
         if (!capturePage("EQ page",".eq.png") || graph->isVisible()) return 3;
+       #if WFAW_DESIGN_LAB
+        wfaw::ui::EqEditor* eq{};
+        for (auto* child : editor->getChildren())
+            if (auto* view=dynamic_cast<wfaw::ui::EqEditor*>(child)) eq=view;
+        if (!eq) return 3;
+        const auto button=[&](const char* id){return dynamic_cast<juce::Button*>(eq->findChildWithID(id));};
+        auto* select=button("slot-03");
+        auto* dock=button("dynamic-expand");
+        auto* learn=button("dynamic-learn");
+        if (!select || !dock || !learn) return 3;
+        select->onClick();
+        dock->onClick();
+        if (!learn->isVisible() || !learn->isEnabled()) return 3;
+        learn->onClick();
+        // Keep Learn running with the dock hidden, then check the original circular progress face.
+        dock->onClick();
+        for (int block=0;block<378;++block)
+        {
+            for (int i=0;i<127;++i)
+            {
+                const auto tone=.17f*float(std::sin(2.*std::numbers::pi*250.*(block*127+i)/48000.));
+                for (int ch=0;ch<2;++ch) data.setSample(ch,i,tone);
+            }
+            plugin->processBlock(data,midi);
+            if ((block%12)==11) eq->pollDynamics();
+        }
+        eq->pollDynamics();
+        if (!eq->displaysLiveDynamics() || learn->isVisible()) return 3;
+        dock->onClick();
+        eq->pollDynamics();
+        if (!learn->getDescription().contains("50%") || learn->getButtonText()!="Stop")
+        {
+            std::cerr<<"Dock Learn failed: "<<learn->getDescription()<<'\n';
+            return 3;
+        }
+        if (!capture(".eq-dock.png",1480,900)) return 3;
+        learn->onClick();
+        if (!capture(".eq-min.png",800,574) || !capture(".eq-2x.png",960,663,2.f)) return 3;
+        dock->onClick();
+       #endif
         if (!capturePage("Saturation page",".return.png") || !graph->isVisible()) return 3;
         if (!capturePage("Bypass EQ",".eq-bypassed.png") || !capturePage("Bypass EQ",".eq-enabled.png")
             || !capturePage("Bypass Sat",".sat-bypassed.png") || !capturePage("Bypass Sat",".sat-enabled.png")

@@ -1,10 +1,10 @@
-name: Phase 7E.5 real-time oversampling switching Windows qualification
+name: Phase 8E Renaissance Windows qualification
 
 on:
   workflow_dispatch:
     inputs:
       review_sha:
-        description: Full owner-approved commit SHA required on the protected 7E.5 review branch
+        description: Full owner-approved commit SHA required on the protected 8E review branch
         type: string
         required: false
         default: ''
@@ -31,7 +31,7 @@ jobs:
       github.event.repository.visibility == 'public' && inputs.free_storage_confirmed &&
       github.ref_protected &&
       (github.ref == 'refs/heads/main' ||
-       (github.ref == 'refs/heads/codex/phase-7e-5' && inputs.review_sha == github.sha && !inputs.reference_review)) &&
+       (github.ref == 'refs/heads/codex/phase-8e' && inputs.review_sha == github.sha && !inputs.reference_review)) &&
       github.actor == 'Kenny5277' && github.triggering_actor == 'Kenny5277'
     runs-on: windows-2022
     timeout-minutes: 90
@@ -43,14 +43,14 @@ jobs:
       BUILD_DIR: build/windows-x64
       VST3_DIR: build/windows-x64/WfaWVibeQ_artefacts/Release/VST3
       SATURATION_DIR: build/windows-x64/WfaWSaturationDiagnostic_artefacts/Release/VST3
-      PRODUCT: WfaW Vibe Q A
+      PRODUCT: WfaW Vibe Q B
     steps:
       - name: Verify the exact review ref before checkout
         env:
           REVIEW_SHA: ${{ inputs.review_sha }}
         run: |
           if ($env:GITHUB_REF -cne 'refs/heads/main' -and
-              ($env:GITHUB_REF -cne 'refs/heads/codex/phase-7e-5' -or
+              ($env:GITHUB_REF -cne 'refs/heads/codex/phase-8e' -or
                $env:REVIEW_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:REVIEW_SHA -cne $env:GITHUB_SHA)) {
             throw 'Unexpected review branch or commit'
           }
@@ -89,9 +89,9 @@ jobs:
             ./ci/resolve-tape-reference.ps1 -Version $version -Log out/logs/baselines.txt
           }
 
-      - name: Configure production and Phase 7E.5 Release
+      - name: Configure production and Phase 8E Release
         run: |
-          cmake --preset windows-x64 -DWFAW_SATURATION_CANDIDATES=ON -DWFAW_DESIGN_LAB=ON -DWFAW_DEVELOPMENT_SLOT=A -DWFAW_SATURATION_DIAGNOSTIC=OFF -DWFAW_LIFECYCLE_TELEMETRY=OFF -DWFAW_OVERSAMPLING_DIAGNOSTIC=ON -DWFAW_DRAG_DIAGNOSTICS=ON "-DWFAW_PHASE5E_CORE=$env:WFAW_PHASE5E_CORE" "-DWFAW_PHASE6_VST3=$env:WFAW_PHASE6_VST3" "-DWFAW_LIFECYCLE_BASELINE_VST3=$env:WFAW_PHASE7B2B_VST3" "-DWFAW_DIAGNOSTIC_BUILD_ID=$($env:GITHUB_SHA.Substring(0,7))" 2>&1 |
+          cmake --preset windows-x64 -DWFAW_SATURATION_CANDIDATES=ON -DWFAW_DESIGN_LAB=ON -DWFAW_DEVELOPMENT_SLOT=B -DWFAW_SATURATION_DIAGNOSTIC=OFF -DWFAW_LIFECYCLE_TELEMETRY=OFF -DWFAW_OVERSAMPLING_DIAGNOSTIC=ON -DWFAW_DRAG_DIAGNOSTICS=ON "-DWFAW_PHASE5E_CORE=$env:WFAW_PHASE5E_CORE" "-DWFAW_PHASE6_VST3=$env:WFAW_PHASE6_VST3" "-DWFAW_LIFECYCLE_BASELINE_VST3=$env:WFAW_PHASE7B2B_VST3" "-DWFAW_DIAGNOSTIC_BUILD_ID=$($env:GITHUB_SHA.Substring(0,7))" 2>&1 |
             Tee-Object out/logs/configure-phase7c.txt
           exit $LASTEXITCODE
 
@@ -101,7 +101,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $inventory | Set-Content out/logs/inventory.json
           $tests = @(($inventory | ConvertFrom-Json).tests.name)
-          if ($tests.Count -ne 61) { throw "Expected 61 CTests including Phase 7E.5, found $($tests.Count)" }
+          if ($tests.Count -ne 61) { throw "Expected 61 CTests including Phase 8E, found $($tests.Count)" }
           foreach ($test in @('phase7e5_switch', 'phase7e_engine', 'phase7e_quality', 'phase7e_profile', 'lifecycle_bank', 'lifecycle_bank_characterize', 'phase7c_saturation', 'phase7a_diagnostic', 'phase7b_vst3', 'lifecycle_vst3', 'phase5f_audio_equivalence')) {
             if ($test -notin $tests) { throw "Missing required test $test" }
           }
@@ -122,7 +122,7 @@ jobs:
           $production = Join-Path $env:VST3_DIR 'WfaW Vibe Q.vst3/Contents/Resources/moduleinfo.json'
           Copy-Item -LiteralPath $candidate -Destination out/logs/candidate-moduleinfo.json
           Copy-Item -LiteralPath $production -Destination out/logs/production-moduleinfo.json
-          foreach ($identity in @(@{ Manifest = $candidate; Name = $env:PRODUCT; Suffix = '5766617757767161' },
+          foreach ($identity in @(@{ Manifest = $candidate; Name = $env:PRODUCT; Suffix = '5766617757767162' },
                                    @{ Manifest = $production; Name = 'WfaW Vibe Q'; Suffix = '5766617757767165' })) {
             $manifest = Get-Content -LiteralPath $identity.Manifest -Raw | ConvertFrom-Json
             $expected = @("ABCDEF019182FAEB$($identity.Suffix)", "ABCDEF011234ABCD$($identity.Suffix)")
@@ -133,23 +133,23 @@ jobs:
             "$($identity.Name): $($manifest.Classes.CID -join ', ')" >> out/logs/identity.txt
           }
           $projects = @(Get-ChildItem -LiteralPath $env:BUILD_DIR -Filter 'WfaWSaturationDiagnostic*.vcxproj' -File -Recurse)
-          $bundleId = 'audio.worldfromawindow.vibeq.dev.a'
+          $bundleId = 'audio.worldfromawindow.vibeq.dev.b'
           $definition = Select-String -LiteralPath $projects.FullName -SimpleMatch "JucePlugin_CFBundleIdentifier=$bundleId"
-          $code = Select-String -LiteralPath $projects.FullName -SimpleMatch 'JucePlugin_PluginCode=0x57767161'
-          if (!(Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_SLOT_A=1') -or
-              (Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_SLOT_B=1') -or !$definition -or !$code) { throw 'Candidate project lacks the generated bundle ID or plugin code' }
-          "Generated bundle ID: $bundleId; plugin code: Wvqa (0x57767161)" >> out/logs/identity.txt
+          $code = Select-String -LiteralPath $projects.FullName -SimpleMatch 'JucePlugin_PluginCode=0x57767162'
+          if (!(Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_SLOT_B=1') -or
+              (Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_SLOT_A=1') -or !$definition -or !$code) { throw 'Candidate project lacks the generated bundle ID or plugin code' }
+          "Generated bundle ID: $bundleId; plugin code: Wvqb (0x57767162)" >> out/logs/identity.txt
           $productionProject = Join-Path $env:BUILD_DIR 'WfaWVibeQ.vcxproj'
           if (!(Select-String -LiteralPath $projects.FullName -SimpleMatch 'WFAW_DESIGN_LAB=1') -or
               (Select-String -LiteralPath $productionProject -SimpleMatch @('WFAW_DESIGN_LAB=1','WFAW_SLOT_A=1','WFAW_SLOT_B=1'))) {
             throw 'The design lab must be diagnostic-only'
           }
           'Design Lab enabled for the candidate and excluded from production' >> out/logs/identity.txt
-          Copy-Item -LiteralPath "$env:BUILD_DIR/generated/phase7c/BuildInfo.h" -Destination out/logs/phase7e5-build-info.h
+          Copy-Item -LiteralPath "$env:BUILD_DIR/generated/phase7c/BuildInfo.h" -Destination out/logs/phase8e-build-info.h
 
       - name: Run functional CTests
         env:
-          WFAW_SATURATION_SCREENSHOT: ${{ github.workspace }}/out/logs/phase7e5-editor.png
+          WFAW_SATURATION_SCREENSHOT: ${{ github.workspace }}/out/logs/phase8e-editor.png
           WFAW_EXPECTED_PHASE: '7B.2B'
         run: |
           $env:WFAW_EXPECTED_REVISION = $env:GITHUB_SHA.Substring(0,7)
@@ -211,7 +211,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
-      - name: Validate production and Phase 7E.5 at strictness 5
+      - name: Validate production and Phase 8E at strictness 5
         run: |
           ./ci/validate-vst3.ps1 -BundleDirectory $env:VST3_DIR -LogDirectory out/logs/production
           ./ci/validate-vst3.ps1 -BundleDirectory $env:SATURATION_DIR -LogDirectory out/logs/phase7c -ProductName $env:PRODUCT -ExpectedLatency 138 -NativeLatencyEvidence "$env:BUILD_DIR/Testing/Temporary/LastTest.log"
@@ -221,11 +221,11 @@ jobs:
         env:
           REFERENCE_REVIEW: ${{ inputs.reference_review }}
         run: |
-          $info=Get-Content out/logs/phase7e5-build-info.h -Raw
-          if (!$info.Contains('"7E.5"') -or !$info.Contains($env:GITHUB_SHA.Substring(0,7))) { throw 'Build metadata' }
-          Get-Content out/logs/phase7e5-build-info.h
-          foreach ($suffix in @('', '.eq.png', '.folded.png', '.collapsed.png', '.lab-eq.png', '.lab-sat.png')) {
-            if (!(Test-Path -LiteralPath "out/logs/phase7e5-editor.png$suffix")) { throw "Missing graph capture $suffix" }
+          $info=Get-Content out/logs/phase8e-build-info.h -Raw
+          if (!$info.Contains('"8E"') -or !$info.Contains($env:GITHUB_SHA.Substring(0,7))) { throw 'Build metadata' }
+          Get-Content out/logs/phase8e-build-info.h
+          foreach ($suffix in @('', '.eq.png', '.folded.png', '.collapsed.png', '.lab-eq.png', '.lab-sat.png', '.sat-min.png', '.sat-wide.png', '.eq-min.png', '.eq-dock.png', '.eq-2x.png')) {
+            if (!(Test-Path -LiteralPath "out/logs/phase8e-editor.png$suffix")) { throw "Missing graph capture $suffix" }
           }
           ./ci/package-qualification.ps1 -IncludeReferences:($env:REFERENCE_REVIEW -eq 'true')
 
@@ -241,7 +241,7 @@ jobs:
         if: always() && steps.evidence.outputs.ready == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: phase7e5-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: phase8e-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             out/logs/
             build/windows-x64/Testing/Temporary/
@@ -261,7 +261,7 @@ jobs:
         if: inputs.reference_review
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: phase7e5-reference-review-${{ github.run_id }}-${{ github.run_attempt }}
+          name: phase8e-reference-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/reference-review/
           if-no-files-found: error
           compression-level: 0

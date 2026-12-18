@@ -9,9 +9,9 @@ else()
 endif()
 
 function(wfaw_configure_phase7c_build_info)
-    set(WFAW_PHASE "7E.5")
-    set(WFAW_MILESTONE "Real-Time Oversampling Switching")
-    set(WFAW_FEATURES "Tape 8, Tape 9, Tanh, RECT and FUZZ with live oversampling changes, aligned 138-sample residuals and versioned recall.")
+    set(WFAW_PHASE "8E")
+    set(WFAW_MILESTONE "Renaissance")
+    set(WFAW_FEATURES "Unified EQ and saturation workspaces, direct dynamics, docked controls, pigment selectors and Design Lab.")
     configure_file("${PROJECT_SOURCE_DIR}/cmake/BuildInfo.h.in"
         "${PROJECT_BINARY_DIR}/generated/phase7c/BuildInfo.h" @ONLY)
     message(STATUS "WfaW diagnostic Phase ${WFAW_PHASE} · ${WFAW_BUILD_REVISION} · ${WFAW_BUILD_DATE} UTC")

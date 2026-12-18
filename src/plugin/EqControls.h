@@ -290,7 +290,12 @@ public:
         }
         if (!isEnabled()) g.setOpacity(0.45f);
         g.setColour(textAccent);
+       #if WFAW_SATURATION_CANDIDATES
+        const auto size = kind == Kind::frequency ? 21.f : kind == Kind::q ? 16.f : 18.f;
+        g.setFont(visualFont(*this,size,fontRole,kind == Kind::q ? juce::Font::plain : juce::Font::bold,float(getHeight()-1)));
+       #else
         g.setFont(visualFont(*this,17.f,fontRole,juce::Font::bold,float(getHeight()-2)));
+       #endif
 #if WFAW_DESIGN_LAB
         g.setFont(fitVisualText(g.getCurrentFont(),displayText(),getWidth()-5));
         g.drawFittedText(displayText(), getLocalBounds().reduced(2, 0), alignment, 1, .5f);
@@ -479,7 +484,10 @@ private:
             g.drawHorizontalLine(y, track.getRight() + 2, track.getRight() + 6);
             g.drawText(juce::String(tick), 28, y - 7, 35, 14, juce::Justification::centredLeft);
         }
-        g.drawText("dBFS", 28, getHeight() / 2 + 6, 35, 14, juce::Justification::centredLeft);
+       #if WFAW_SATURATION_CANDIDATES
+        if (getHeight()>=74)
+       #endif
+            g.drawText("dBFS", 28, getHeight() / 2 + 6, 35, 14, juce::Justification::centredLeft);
         g.setColour(juce::Colour(0xff27272b));
         g.fillRect(track);
         if (detectorLevel)

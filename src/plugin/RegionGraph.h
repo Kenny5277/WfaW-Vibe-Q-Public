@@ -17,6 +17,18 @@ inline double extractionWeight(double hz, const saturation::Region& region, doub
     return 1. / std::hypot(1., region.q * (ratio - 1. / ratio));
 }
 
+// Visual salience only. Leave the measured -3 dB ribbon and spectrum tint alone.
+// Apply extra contrast below Q=1 to the low-level skirts, retaining a power
+// component so a very broad filter still looks broad. Unity stays unity.
+inline float cloudWeight(float magnitude, float q, float falloff)
+{
+    const auto power=magnitude*magnitude;
+    const auto broad=std::clamp((1.f-q)/.75f,0.f,1.f);
+    const auto amount=std::clamp((.35f+.5f*broad)*falloff,0.f,1.f);
+    const auto focus=power*power;
+    return power*((1.f-amount)+amount*focus);
+}
+
 class RegionGraph final : public juce::Component
 {
     using Point = juce::Point<float>;
@@ -134,10 +146,12 @@ public:
         if (area.isEmpty()) return;
         using Key = ui::VisualKey;
         const auto& style=ui::visualDesign(*this);
-        g.setColour(ui::visualShade(juce::Colours::black,style.get(Key::background)));
+        g.setColour(ui::visualShade(juce::Colour(0xff101315),style.get(Key::background)));
         g.fillRoundedRectangle(getLocalBounds().toFloat(),9);
         g.setColour(ui::visualContrast(juce::Colour(0xff303137),style.ratio(Key::separator)));
         g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(.5f),9,1);
+        g.setColour(juce::Colour(0xff080a0b));
+        g.fillRect(area);
         for (const auto i : order())
         {
             const auto& region=state.regions[i];
@@ -150,7 +164,8 @@ public:
             {
                 const auto t=float(n)/float(points);
                 const auto weight=float(extractionWeight(hzAt(area.getX()+t*area.getWidth()),region,rate));
-                cloud.addColour(t,colour.withAlpha(style.ratio(Key::cloud)*weight*weight*region.mix));
+                cloud.addColour(t,colour.withAlpha(style.ratio(Key::cloud)*region.mix
+                    *cloudWeight(weight,region.q,style.ratio(Key::falloff))*(i==current ? 1.f : .76f)));
             }
             g.setGradientFill(cloud);
             g.fillRect(area);
@@ -173,6 +188,7 @@ public:
         for (int db : {-36,-24,-12,-6,0,6,12,18,24,30})
         {
             if (wide ? (db==-6 || db==6 || db==18) : db < -6) continue;
+            if (area.getHeight()<135 && db!=0 && db!=30 && db!=(wide ? -36 : -6)) continue;
             const int py=juce::roundToInt(y(db));
             g.setColour(ui::visualContrast(juce::Colour(db==0 ? 0xff5c5e65 : 0xff232427),style.ratio(Key::grid)));
             g.drawHorizontalLine(py,area.getX(),area.getRight());
@@ -219,7 +235,7 @@ public:
         {
             const auto& b=state.regions[i];
             if (!b.enabled && i!=current) continue;
-            const auto diameter=15.f*style.ratio(Key::node);
+            const auto diameter=ui::nodeDiameter(style,i==current);
             auto numberFont=ui::visualFont(*this,12.f,Key::axisType,juce::Font::bold,std::min(13.f,diameter-1.f));
             numberFont.setHeight(std::min(numberFont.getHeight(),diameter-1.f));
             g.setFont(numberFont);
@@ -239,7 +255,7 @@ public:
             }
             g.setColour(ink(b.model));
             if (on) g.fillEllipse(circle); else g.drawEllipse(circle,1.8f);
-            if (on) g.setColour(ink(b.model).contrasting());
+            if (on) g.setColour(juce::Colour(0xff07090a));
             g.drawText(juce::String(i),circle.toNearestInt(),juce::Justification::centred);
         }
     }
@@ -274,6 +290,16 @@ private:
             if (dx==0) line.startNewSubPath(px,py);
             else line.lineTo(px,py);
             if (post && dx%4==0 && dx && dx<r.getWidth()) colour.addColour(dx/r.getWidth(),tint(hz,neutral));
+        }
+        if (!post || !showPre)
+        {
+            auto fill=line;
+            const auto end=line.getCurrentPosition();
+            fill.lineTo(end.x,r.getBottom());
+            fill.lineTo(r.getX(),r.getBottom());
+            fill.closeSubPath();
+            g.setColour(juce::Colour(0xff9aa9b0).withAlpha(.105f));
+            g.fillPath(fill);
         }
         if (post) g.setGradientFill(colour);
         else g.setColour(neutral);

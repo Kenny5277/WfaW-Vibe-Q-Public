@@ -54,8 +54,12 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
         enum class Face { ready, capturing, success, insufficient };
         bool hitTest(int x, int y) override
         {
+           #if WFAW_SATURATION_CANDIDATES
+            return juce::TextButton::hitTest(x,y);
+           #else
             return juce::TextButton::hitTest(x, y)
                 && getLocalBounds().toFloat().getCentre().getDistanceFrom({x + .5f, y + .5f}) <= 9.5f;
+           #endif
         }
         void setFace(Face next, juce::Colour bandColour, float fraction)
         {
@@ -139,6 +143,17 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
         void setCaptionSize(float next) noexcept { captionSize = next; }
         void paintButton(juce::Graphics& g, bool highlighted, bool pressed) override
         {
+           #if WFAW_SATURATION_CANDIDATES
+            if (getButtonText().isEmpty())
+            {
+                if (highlighted || pressed || hasKeyboardFocus(false))
+                {
+                    g.setColour(accent.withAlpha(.7f));
+                    g.fillRoundedRectangle(getLocalBounds().toFloat().withSizeKeepingCentre(24.f,2.f),1.f);
+                }
+                return;
+            }
+           #endif
             if (getToggleState() || highlighted || pressed || hasKeyboardFocus(false))
             {
                 g.setColour(accent.withAlpha(getToggleState() ? 0.14f : 0.10f));
@@ -247,6 +262,10 @@ class EqEditor final : public juce::AudioProcessorEditor, private juce::Timer
         void setAccent(juce::Colour value) { accent = value; repaint(); }
         void paintButton(juce::Graphics& g, bool highlighted, bool pressed) override
         {
+           #if WFAW_SATURATION_CANDIDATES
+            paintActivation(g,*this,accent,highlighted || pressed);
+            return;
+           #endif
             auto circle = getLocalBounds().toFloat().withSizeKeepingCentre(14.f*visualDesign(*this).ratio(VisualKey::dot),
                                                                      14.f*visualDesign(*this).ratio(VisualKey::dot));
             if (hasKeyboardFocus(false))
@@ -462,7 +481,11 @@ public:
         contextPlacement.setVisible(false);
         contextPlacement.onClick = [this]
         {
+           #if WFAW_SATURATION_CANDIDATES
+            if (inspectorSlot) showPlacementMenu(*inspectorSlot, contextPlacement, false);
+           #else
             if (hoveredBand) showPlacementMenu(*hoveredBand, contextPlacement, false);
+           #endif
         };
         initInspector();
         overviewToggle.onClick = [this] { overviewOpen = !overviewOpen; resized(); repaint(); };
@@ -493,10 +516,17 @@ public:
             initButton(toggle, "overview-enable-" + number(i), 30 + static_cast<int>(i) * 5);
             toggle.setTitle("Band " + number(i) + " enabled");
             toggle.setAccent(colour(i));
+           #if WFAW_SATURATION_CANDIDATES
+            toggle.setButtonText(number(i));
+           #endif
             toggle.setTooltip("Enable or disable band " + number(i));
             toggle.onClick = [this, i]
             {
+               #if WFAW_SATURATION_CANDIDATES
+                if (!readCurrent() || !snapshot->targets.bands[i].present) return;
+               #else
                 selectBandControl(i);
+               #endif
                 change(field(i, "enabled"), toggleState(i) ? 0.0f : 1.0f);
             };
             auto& filter = overviewShape[i];
@@ -535,9 +565,16 @@ public:
             dynamics.setWantsKeyboardFocus(true);
             dynamics.onClick = [this, i]
             {
+               #if WFAW_SATURATION_CANDIDATES
+                if (!readCurrent()) return;
+                const auto& band = snapshot->targets.bands[i];
+                if (band.present && (band.dynamics.enabled || dsp::dynamicShape(band.spec.shape)))
+                    change(field(i,"dynamicEnabled"),band.dynamics.enabled ? 0.f : 1.f);
+               #else
                 select(i, false);
                 inspectDynamics(i);
                 if (detectorField.isEnabled()) detectorField.grabKeyboardFocus();
+               #endif
             };
         }
 
@@ -643,6 +680,7 @@ public:
         if (cursor && !graphDragSource) return nodeHit(*cursor);
         return {};
     }
+    juce::ToggleButton& sharedBypass() { return bypass; }
     NumericField& sharedOutput() { return outputGainField; }
     void sharedHistory(bool redo) { stepHistory(redo); }
     bool historyReady(bool redo) { return redo ? edits.canRedo() : edits.canUndo(); }
@@ -655,8 +693,8 @@ public:
         const auto& style = visualDesign(*this);
        #if WFAW_SATURATION_CANDIDATES
         auto header=area.removeFromTop(style.get(VisualKey::toolbarHeight));
-        analyzerGrab.setVisible(false);
-        bypass.setVisible(false);
+        analyzerGrab.setVisible(true);
+        bypass.setVisible(true);
         title.setVisible(false);
         buildBadge.setVisible(false);
         undoButton.setVisible(false);
@@ -670,6 +708,7 @@ public:
         analyzerPre.setBounds(header.removeFromLeft(66).reduced(2, 3));
         analyzerPost.setBounds(header.removeFromLeft(74).reduced(2, 3));
         analyzerSidechain.setBounds(header.removeFromLeft(58).reduced(2, 3));
+        analyzerGrab.setBounds(header.removeFromLeft(74).reduced(2,3));
         #else
         analyzerPre.setBounds(header.removeFromLeft(56).reduced(2, 3));
         analyzerPost.setBounds(header.removeFromLeft(62).reduced(2, 3));
@@ -721,6 +760,13 @@ public:
             overviewColumns = {};
         previousPage.setVisible(overviewOpen);
         nextPage.setVisible(overviewOpen);
+       #if WFAW_SATURATION_CANDIDATES
+        // Reuse the overview navigation rail even with the band cards hidden.
+        const auto rail = overviewOpen ? previousPage.getBounds() : overviewToggle.getBounds();
+        dynamicExpand.setBounds(area.getCentreX() - 24, rail.getY(), 48, rail.getHeight());
+        if (!overviewOpen) overviewToggle.setBounds(overviewBounds.getRight()-40,rail.getY(),36,18);
+        dockBounds = dockOpen ? area.removeFromBottom(style.get(VisualKey::dockHeight)) : juce::Rectangle<int>{};
+       #endif
         graphBounds = area;
         const auto controls = area.removeFromTop(26);
         plotBounds = area.withTrimmedLeft(48).withTrimmedRight(46).withTrimmedBottom(28);
@@ -756,6 +802,27 @@ public:
     void paint(juce::Graphics& g) override
     {
         const auto& style = visualDesign(*this);
+       #if WFAW_SATURATION_CANDIDATES
+        g.fillAll(visualShade(juce::Colour(0xff171a1d),style.get(VisualKey::background)));
+        g.setColour(visualShade(juce::Colour(0xff101315),style.get(VisualKey::background)));
+        g.fillRoundedRectangle(graphBounds.toFloat(),9.f);
+        g.setColour(juce::Colour(0xff080a0b));
+        g.fillRect(plotBounds);
+        if (snapshot && overviewOpen)
+            for (std::size_t i=overviewStart;i<overviewStart+8;++i)
+                paintPanel(g,columnRects[i],style,colour(i),snapshot->targets.bands[i].enabled,selected.test(i));
+        const auto rail=dynamicExpand.getBounds();
+        g.setColour(visualContrast(juce::Colour(0xff343b40),style.ratio(VisualKey::separator)));
+        g.drawHorizontalLine(rail.getCentreY(),58.f,float(rail.getX()));
+        g.drawHorizontalLine(rail.getCentreY(),float(rail.getRight()),float(getWidth()-58));
+        if (overviewOpen)
+        {
+            g.setColour(juce::Colour(0xffa1aaaf));
+            g.setFont(sansFont(13.f));
+            g.drawText("Bands "+number(overviewStart)+" - "+number(overviewStart+7)+" / 24",
+                       overviewToggle.getRight()+6,overviewToggle.getY(),150,18,juce::Justification::centredLeft);
+        }
+       #else
         g.fillAll(visualShade(juce::Colours::black, style.get(VisualKey::background)));
         if (snapshot && overviewOpen)
             for (std::size_t i = overviewStart; i < overviewStart + 8; ++i)
@@ -764,6 +831,7 @@ public:
                     g.setColour(colour(i).withAlpha(.22f * style.ratio(VisualKey::highlight)));
                     g.fillRoundedRectangle(columnRects[i].toFloat().reduced(1), 7.0f);
                 }
+       #endif
         g.setColour(visualContrast(juce::Colour(0xff303137),style.ratio(VisualKey::separator)));
         g.drawRoundedRectangle(graphBounds.toFloat(), 9.0f, 1.0f);
         if (curves && curves->maxHz < plotMaxHz)
@@ -1327,23 +1395,22 @@ private:
             column.removeFromTop(style.get(VisualKey::panelHeight)/2);
             const bool occupied = snapshot && snapshot->targets.bands[i].present;
             slots[i].setVisible(true);
+           #if WFAW_SATURATION_CANDIDATES
+            overviewDynamics[i].setVisible(occupied);
+           #else
             overviewDynamics[i].setVisible(occupied && snapshot->targets.bands[i].dynamics.enabled);
+           #endif
             if (occupied)
             {
                #if WFAW_SATURATION_CANDIDATES
-                const auto headingRow = column.removeFromTop(line);
-                auto headingSpace = headingRow;
-                if (snapshot->targets.bands[i].dynamics.enabled)
-                    overviewDynamics[i].setBounds(headingSpace.removeFromRight(
-                        std::min(44, std::max(30, headingSpace.getWidth() / 3))));
-                else
-                    overviewDynamics[i].setBounds({});
-                auto heading = headingSpace.withSizeKeepingCentre(std::min(47, headingSpace.getWidth()), line);
-                overviewEnabled[i].setBounds(heading.removeFromLeft(21));
-                slots[i].setBounds(heading);
-                auto filterRow = column.removeFromTop(line);
-                overviewPlacement[i].setBounds(filterRow.removeFromRight(26));
-                overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(std::min(46,filterRow.getWidth()), line));
+                auto heading=column.removeFromTop(2*line);
+                const auto side=std::clamp(heading.getWidth()/3,30,44);
+                auto right=heading.removeFromRight(side);
+                overviewPlacement[i].setBounds(right.removeFromTop(line));
+                overviewDynamics[i].setBounds(right);
+                slots[i].setBounds(heading.removeFromBottom(std::max(11,line-7)));
+                overviewEnabled[i].setBounds(heading.removeFromLeft(side));
+                overviewShape[i].setBounds(heading.withSizeKeepingCentre(std::min(48,heading.getWidth()),heading.getHeight()));
                #else
                 const auto headingRow = column.removeFromTop(line);
                 overviewDynamics[i].setBounds(headingRow.withWidth(25));
@@ -1354,9 +1421,15 @@ private:
                 overviewPlacement[i].setBounds(filterRow.withLeft(filterRow.getRight() - 22));
                 overviewShape[i].setBounds(filterRow.withSizeKeepingCentre(46, line));
                #endif
+               #if WFAW_SATURATION_CANDIDATES
+                const int valueWidth=std::min(column.getWidth(),128);
+                for (auto* field : {&overviewFrequency[i],&overviewGain[i],&overviewQ[i]})
+                    field->setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(valueWidth,parameterRow));
+               #else
                 overviewFrequency[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
                 overviewGain[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
                 overviewQ[i].setBounds(column.removeFromTop(parameterRow).withSizeKeepingCentre(std::min(column.getWidth(),80),parameterRow));
+               #endif
             }
             else
                 slots[i].setBounds(column);
@@ -1659,10 +1732,16 @@ private:
         dynamicExpand.setVisible(false);
         dynamicExpand.onClick = [this]
         {
+           #if WFAW_SATURATION_CANDIDATES
+            dockOpen = !dockOpen;
+            resized();
+            repaint();
+           #else
             const auto focused = inspectorControlsFocused();
             if (inspectorSlot) expandedSlots.flip(*inspectorSlot);
             layoutInspector(true);
             if (focused) dynamicExpand.grabKeyboardFocus();
+           #endif
         };
     }
 
@@ -2063,7 +2142,13 @@ private:
             {
                 if (!safe->learnTicket || learn::Capture::slot(safe->learnTicket) != index)
                     safe->expandedSlots.set(index);
+               #if WFAW_SATURATION_CANDIDATES
+                safe->dockOpen=true;
+                safe->resized();
+                safe->repaint();
+               #else
                 safe->inspectDynamics(index);
+               #endif
                 safe->toggleLearn(index);
                 return;
             }
@@ -2206,6 +2291,10 @@ private:
             + " " + (pitch->cents >= 0 ? "+" : "") + juce::String(pitch->cents) + juce::String::fromUTF8("¢");
         const auto gainText = (db >= 0 ? "+" : "") + juce::String(db, 1) + " dB";
         auto box = cursorReadoutBounds();
+       #if WFAW_SATURATION_CANDIDATES
+        g.setColour(juce::Colour(0xed171b1e));
+        g.fillRoundedRectangle(box.toFloat().expanded(5.f,3.f),5.f);
+       #endif
         g.setFont(sansFont(19.0f));
         g.setColour(juce::Colours::white);
         g.drawText(frequencyText, box.removeFromTop(23), juce::Justification::centredLeft);
@@ -2538,7 +2627,11 @@ private:
             const auto& band = targets.bands[i];
             if (!band.present) expandedSlots.reset(i);
             const auto status = band.present ? (band.enabled ? "On" : "Off") : "Empty";
+           #if WFAW_SATURATION_CANDIDATES
+            slots[i].setButtonText(band.present ? juce::String{} : "+ " + number(i));
+           #else
             slots[i].setButtonText(band.present ? number(i) : "+ " + number(i));
+           #endif
             slots[i].setTooltip(band.present
                 ? "Select band " + number(i) + ". Ctrl-click to add to the selection."
                 : "Create band " + number(i) + ".");
@@ -2556,10 +2649,20 @@ private:
             setPlacementButton(overviewPlacement[i], i);
             auto& dynamics = overviewDynamics[i];
             const bool dormant = band.dynamics.enabled && !dsp::dynamicShape(band.spec.shape);
+           #if WFAW_SATURATION_CANDIDATES
+            const bool supported=dsp::dynamicShape(band.spec.shape);
+            dynamics.setToggleState(band.dynamics.enabled,juce::dontSendNotification);
+            dynamics.setAccent(band.dynamics.enabled && supported ? colour(i) : juce::Colour(0xff9aa3aa));
+            dynamics.setTitle("Band "+number(i)+" dynamics");
+            dynamics.setTooltip(dormant ? "Turn off stored dynamics. Cuts cannot process dynamics."
+                : !supported ? "Choose Bell or a shelf to enable dynamics."
+                : band.dynamics.enabled ? "Disable dynamics for band "+number(i) : "Enable dynamics for band "+number(i));
+           #else
             dynamics.setAccent(dormant ? juce::Colour(0xffaaaab2) : colour(i));
             dynamics.setTitle("Band " + number(i) + (dormant ? " Dynamic EQ dormant" : " Dynamic EQ controls"));
             dynamics.setTooltip(dormant ? "Stored settings. Choose Bell or a shelf to use Dynamic EQ."
                                         : "Open this band's Dynamic EQ controls.");
+           #endif
             for (auto* control : {&overviewFrequency[i], &overviewGain[i], &overviewQ[i]})
                 control->setEnabled(band.present);
             overviewGain[i].setEnabled(band.present && !graph::cut(band.spec.shape));
@@ -2569,6 +2672,18 @@ private:
             overviewQ[i].setValue(band.spec.q);
             const auto opacity = band.present && band.enabled ? 1.0f : 0.45f;
             for (auto* component : overviewComponents(i)) component->setAlpha(band.present ? opacity : 0.75f);
+           #if WFAW_SATURATION_CANDIDATES
+            if (band.present)
+            {
+                overviewEnabled[i].setAlpha(1.f);
+                dynamics.setAlpha(1.f);
+                for (auto* field : {&overviewFrequency[i],&overviewGain[i],&overviewQ[i]})
+                {
+                    field->setAlpha(1.f);
+                    field->setAccent(band.enabled ? colour(i) : juce::Colour(0xff9ca5aa));
+                }
+            }
+           #endif
         }
         layoutOverview();
         updateHistoryButtons();
@@ -2755,6 +2870,75 @@ private:
         updateDetectorReadout();
     }
 
+   #if WFAW_SATURATION_CANDIDATES
+    void positionDock()
+    {
+        auto body=panel.reduced(7,2);
+        // Keep the original three editable static values, including when the overview is hidden.
+        auto band=body.removeFromLeft(40);
+        contextBand.setBounds(band.removeFromTop(band.getHeight()/2));
+        contextPlacement.setBounds(band);
+        auto values=body.removeFromLeft(std::clamp(body.getWidth()/8,94,134));
+        int left=3;
+        for (auto* field : {&inspectorFrequency,&inspectorGain,&inspectorQ})
+            field->setBounds(values.removeFromTop(values.getHeight()/left--));
+        const int unit=(body.getWidth()-94)/6;
+        const auto row=[](juce::Rectangle<int> bounds)
+        {
+            return bounds.withTrimmedTop(bounds.getHeight()*2/5).reduced(1,1);
+        };
+        dynamicRangeField.setBounds(row(body.removeFromLeft(unit)));
+        thresholdField.setBounds(row(body.removeFromLeft(unit+14)));
+        detectorField.setBounds(body.removeFromLeft(56));
+        learnButton.setBounds(row(body.removeFromLeft(42)));
+        attackField.setBounds(row(body.removeFromLeft(unit-10)));
+        releaseField.setBounds(row(body.removeFromLeft(unit-10)));
+        auto source=row(body.removeFromLeft(unit-4));
+        internalSource.setBounds(source.removeFromLeft(source.getWidth()/2));
+        externalSource.setBounds(source);
+        auto trigger=row(body);
+        thresholdAbove.setBounds(trigger.removeFromLeft(trigger.getWidth()/2));
+        thresholdBelow.setBounds(trigger);
+        for (auto* field : inspectorFields()) field->updateVisualFont();
+    }
+
+    void paintDock(juce::Graphics& g)
+    {
+        if (!dockOpen || dockBounds.isEmpty()) return;
+        g.setColour(juce::Colour(0xff1d2124));
+        g.fillRoundedRectangle(dockBounds.toFloat(),6.f);
+        g.setColour(juce::Colour(0xffbdc4c8));
+        g.setFont(visualFont(*this,14.f,VisualKey::contextType,juce::Font::bold,17.f));
+        if (!inspectorSlot || !snapshot)
+        {
+            g.drawText("Select one band to edit dynamics",dockBounds,juce::Justification::centred);
+            return;
+        }
+        const auto index=*inspectorSlot;
+        const auto& band=snapshot->targets.bands[index];
+        const auto label=[&](juce::Rectangle<int> field,const juce::String& text)
+        {
+            const auto title=field.withTop(dockBounds.getY()+3).withBottom(field.getY());
+            g.setColour(juce::Colour(0xffbdc4c8));
+            g.drawFittedText(text,title,juce::Justification::centred,1);
+        };
+        label(dynamicRangeField.getBounds(),!dsp::dynamicShape(band.spec.shape) ? "Dormant" :
+            !band.dynamics.enabled ? "Range (off)" : !band.enabled ? "Band off" : "Range");
+        label(thresholdField.getBounds(),"Threshold");
+        label(learnButton.getBounds(),learnButton.getButtonText());
+        label(attackField.getBounds(),"Attack");
+        label(releaseField.getBounds(),"Release");
+        label(internalSource.getBounds().getUnion(externalSource.getBounds()),
+              band.detectorSource==dsp::DetectorSource::external && !snapshot->auxChannels ? "No aux" : "Source");
+        label(thresholdAbove.getBounds().getUnion(thresholdBelow.getBounds()),"Trigger");
+        g.setColour(colour(index));
+        g.fillRoundedRectangle(dockBounds.toFloat().withWidth(4.f),2.f);
+        g.setColour(juce::Colour(0xff343b40));
+        for (int x : {dynamicRangeField.getX(), attackField.getX(),internalSource.getX(),thresholdAbove.getX()})
+            g.drawVerticalLine(x-1,float(panel.getY()+7),float(panel.getBottom()-7));
+    }
+   #endif
+
     void layoutInspectorControls()
     {
         const auto index = *inspectorSlot;
@@ -2786,19 +2970,29 @@ private:
             fields[i]->setValue(values[i]);
             fields[i]->setVisible(i < 3 || (dynamicPanel && (i < 5 || dynamicsExpanded)));
         }
+       #if WFAW_SATURATION_CANDIDATES
+        if (!dynamics.enabled) detectorField.setDetectorLevel({});
+        positionDock();
+       #else
         for (std::size_t i = 0; i < 3; ++i)
             fields[i]->setBounds(panel.getX() + 4, panel.getY() + 3 + static_cast<int>(i) * 20, 84, 20);
+       #endif
         contextBand.setButtonText(number(index));
         contextBand.setTitle("Band " + number(index) + (band.enabled ? " enabled" : " disabled"));
         contextBand.setTooltip(band.enabled ? "Disable this band and keep its settings." : "Enable this band.");
         contextBand.setToggleState(band.enabled, juce::dontSendNotification);
         contextBand.setAccent(accent.withMultipliedAlpha(opacity));
+       #if !WFAW_SATURATION_CANDIDATES
         contextBand.setBounds(panel.getX() + 88, panel.getY() + 4, 27, 21);
+       #endif
         contextBand.setVisible(true);
         setPlacementButton(contextPlacement, index);
         contextPlacement.setAccent(accent.withMultipliedAlpha(opacity));
+       #if !WFAW_SATURATION_CANDIDATES
         contextPlacement.setBounds(panel.getX() + 88, panel.getY() + 43, 26, 21);
+       #endif
         contextPlacement.setVisible(true);
+       #if !WFAW_SATURATION_CANDIDATES
         dynamicRangeField.setBounds(panel.getX() + 6, panel.getY() + 79, 106, 22);
         detectorField.setBounds(panel.getX() + 119, panel.getY() + 22, 62, 76);
         dynamicExpand.setBounds(panel.getRight() - 23, panel.getY() + 2, 22, 19);
@@ -2806,8 +3000,11 @@ private:
         dynamicExpand.setTitle(dynamicsExpanded ? "Hide advanced dynamics" : "Show advanced dynamics");
         dynamicExpand.setTooltip(dynamicExpand.getTitle());
         dynamicExpand.setVisible(dynamicPanel);
+       #endif
         const bool capturing = learnTicket && learnBand == index;
+       #if !WFAW_SATURATION_CANDIDATES
         learnButton.setBounds(panel.getX() + 231, panel.getY() + 2, 22, 19);
+       #endif
         learnButton.setButtonText(capturing ? "Stop" : "Learn");
         learnButton.setTitle(capturing ? "Cancel Threshold Learn" : "Learn Threshold");
         const bool learnAvailable = capturing || canLearn(index);
@@ -2817,7 +3014,9 @@ private:
         for (auto* button : {&internalSource, &externalSource})
         {
             const bool selectsExternal = button == &externalSource;
+       #if !WFAW_SATURATION_CANDIDATES
             button->setBounds(panel.getX() + 285, panel.getY() + (selectsExternal ? 49 : 28), 36, 20);
+       #endif
             button->setToggleState(external == selectsExternal, juce::dontSendNotification);
             button->setAccent(external == selectsExternal ? accent : juce::Colour(0xffaaaab2));
             button->setVisible(dynamicPanel && dynamicsExpanded);
@@ -2826,20 +3025,44 @@ private:
         {
             const bool selectsBelow = button == &thresholdBelow;
             const bool below = dynamics.direction == dsp::ThresholdDirection::below;
+       #if !WFAW_SATURATION_CANDIDATES
             button->setBounds(panel.getX() + 329, panel.getY() + (selectsBelow ? 49 : 28), 49, 20);
+       #endif
             button->setToggleState(below == selectsBelow, juce::dontSendNotification);
             button->setAccent(below == selectsBelow ? accent : juce::Colour(0xffaaaab2));
             button->setVisible(dynamicPanel && dynamicsExpanded);
         }
+       #if !WFAW_SATURATION_CANDIDATES
         const std::array advanced{&thresholdField, &attackField, &releaseField};
         for (std::size_t i = 0; i < advanced.size(); ++i)
             advanced[i]->setBounds(panel.getX() + 182, panel.getY() + 18 + static_cast<int>(i) * 31, 98, 21);
+       #endif
         if (interactive && focusMeter && detectorField.isShowing() && detectorField.isEnabled()) detectorField.grabKeyboardFocus();
         updateDetectorReadout();
     }
 
     void layoutInspector(bool force)
     {
+       #if WFAW_SATURATION_CANDIDATES
+        auto target=single();
+        if (!dockOpen || !snapshot || (target && !snapshot->targets.bands[*target].present))
+            target.reset();
+        if (inspectorSlot!=target || !dynamicExpand.isVisible())
+        {
+            hideInspectorControls();
+            inspectorSlot=target;
+            detectorField.setDetectorLevel({});
+            repaint(dockBounds);
+        }
+        panel=dockBounds;
+        dynamicPanel=dynamicsExpanded=target.has_value();
+        if (target) layoutInspectorControls();
+        if (force && dockOpen) repaint(dockBounds);
+        dynamicExpand.setVisible(true);
+        dynamicExpand.setDirection(dockOpen ? VectorArrowButton::Direction::up : VectorArrowButton::Direction::down);
+        dynamicExpand.setTitle(dockOpen ? "Hide dynamics" : "Show dynamics");
+        dynamicExpand.setTooltip(dynamicExpand.getTitle());
+       #else
         const auto previousPanel = panel;
         if (!snapshot || !hoveredBand || !snapshot->targets.bands[*hoveredBand].present || graphBounds.isEmpty())
         {
@@ -2983,10 +3206,14 @@ private:
             repaint(previousPanel.expanded(2));
             repaint(panel.expanded(2));
         }
+       #endif
     }
 
     void paintNodeReadout(juce::Graphics& g)
     {
+       #if WFAW_SATURATION_CANDIDATES
+        paintDock(g);
+       #else
         if (grabDrag || marquee || panel.isEmpty() || !hoveredBand || !snapshot) return;
         const auto& band = snapshot->targets.bands[*hoveredBand];
         if (!band.present) return;
@@ -3018,6 +3245,7 @@ private:
                     g.drawText("No aux", panel.getX() + 281, panel.getY() + 73, 43, 14, juce::Justification::centred);
             }
         }
+       #endif
     }
 
     void rebuildGrid()
@@ -3168,6 +3396,9 @@ private:
         g.drawText("EQ dB", plotBounds.getX() + 3, plotBounds.getY() - 22, captionWidth, 18,
                    juce::Justification::centredLeft);
         for (const auto db : gainTicks(graphRangePreference))
+           #if WFAW_SATURATION_CANDIDATES
+            if (plotBounds.getHeight()>=135 || db==0 || std::abs(db)==gainLimit(graphRangePreference))
+           #endif
             g.drawText(juce::String(db), plotBounds.getX() - 41, juce::roundToInt(screen(10, db).y) - 9,
                        34, 18, juce::Justification::centredRight);
         g.setFont(visualFont(*this,14.f,VisualKey::axisType,juce::Font::bold,19.f));
@@ -3699,10 +3930,19 @@ private:
                 const auto& band = snapshot->targets.bands[i];
                 if (!band.present)
                     continue;
+               #if WFAW_SATURATION_CANDIDATES
+                const bool focus=selected.test(i);
+                const auto fill=visualDesign(*this).ratio(VisualKey::responseFill);
+                g.setColour(colour(i).withAlpha(fill*(band.enabled ? (focus ? 1.65f : 1.f) : .22f)));
+                g.fillPath(fills[i]);
+                g.setColour(colour(i).withAlpha(!band.enabled ? .45f : focus ? 1.f : .78f));
+                const juce::PathStrokeType stroke(focus ? 1.8f : 1.f);
+               #else
                 g.setColour(colour(i).withAlpha(graph::bandFillOpacity));
                 g.fillPath(fills[i]);
                 g.setColour(colour(i));
                 const juce::PathStrokeType stroke(selected.test(i) ? 2.0f : 1.25f);
+               #endif
                 if (band.enabled)
                     g.strokePath(outlines[i], stroke);
                 else
@@ -3720,8 +3960,13 @@ private:
                 g.setColour(juce::Colour(0xffd4d4d9));
                 g.fillPath(dashed);
             }
+           #if WFAW_SATURATION_CANDIDATES
+            g.setColour(juce::Colour(0xffffefc8));
+            g.strokePath(showLive ? liveCombined : combined,juce::PathStrokeType(2.4f,juce::PathStrokeType::curved));
+           #else
             g.setColour(juce::Colour(gold));
             g.strokePath(showLive ? liveCombined : combined, juce::PathStrokeType(3.2f, juce::PathStrokeType::curved));
+           #endif
         }
         if (responseView != 0)
         {
@@ -3729,7 +3974,11 @@ private:
             g.setFont(sansFont(14.0f));
             if (distinct)
             {
+               #if WFAW_SATURATION_CANDIDATES
+                g.setColour(juce::Colour(0xffffefc8));
+               #else
                 g.setColour(juce::Colour(gold));
+               #endif
                 g.drawText(responseView == 1 ? "Left" : "Mid", legend.removeFromLeft(49), juce::Justification::centredRight);
                 g.setColour(juce::Colour(0xffd4d4d9));
                 g.drawText(responseView == 1 ? "Right" : "Side", legend, juce::Justification::centredRight);
@@ -3773,7 +4022,7 @@ private:
                     continue;
                 const auto position = node(i);
                #if WFAW_SATURATION_CANDIDATES
-                const auto diameter = 15.f*style.ratio(VisualKey::node);
+                const auto diameter = nodeDiameter(style,selectedPass);
                #else
                 const auto diameter = 21.f*style.ratio(VisualKey::node);
                #endif
@@ -3795,7 +4044,28 @@ private:
                     g.setColour(juce::Colour(gold));
                     g.drawEllipse(bounds.expanded(6.0f), 1.5f);
                 }
+               #if WFAW_SATURATION_CANDIDATES
+                g.setColour(juce::Colour(0xff080a0b));
+                g.fillEllipse(bounds.expanded(1.3f));
+                g.setColour(colour(i));
+                if (band.enabled) g.fillEllipse(bounds);
+                else g.drawEllipse(bounds,1.35f);
+                const auto digits=juce::String(int(i+1));
+                g.setFont(fitVisualText(visualFont(*this,13.f,VisualKey::axisType,juce::Font::bold,diameter-1.f),
+                                        digits,int(diameter)-3));
+                if (band.enabled) g.setColour(juce::Colour(0xff070809));
+                g.drawText(digits,bounds,juce::Justification::centred,false);
+                if (band.placement!=routing::Placement::stereo)
+                {
+                    const auto badge=bounds.withSizeKeepingCentre(14.f,14.f).translated(.68f*diameter,0.f);
+                    g.setColour(juce::Colour(0xff141719));
+                    g.fillRoundedRectangle(badge,3.f);
+                    g.setColour(colour(i));
+                    g.drawText(placementLetters[std::size_t(band.placement)],badge,juce::Justification::centred,false);
+                }
+               #else
                 paintBandNode(g, bounds, colour(i), band.placement, band.enabled);
+               #endif
                 if (const auto direction = offScaleDirection(graph::nodeGain(band.spec), graphRangePreference))
                 {
                     const auto base = position.y - 17.5f * direction;
@@ -3997,6 +4267,10 @@ private:
     };
     std::optional<Marquee> marquee;
     bool sliderDrag = false, sliderCanceled = false;
+   #if WFAW_SATURATION_CANDIDATES
+    bool dockOpen = false;
+    juce::Rectangle<int> dockBounds;
+   #endif
     bool overviewOpen = true;
     std::size_t overviewStart = 0;
     std::optional<Point> cursor;
@@ -4027,7 +4301,7 @@ private:
     static constexpr std::array ticks{10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000};
     juce::Label title, info, selection, help, frequencyLabel, gainLabel, qLabel, contextPitch;
    #if WFAW_SATURATION_CANDIDATES
-    SubtleToggle bypass{"All off"}, enabled{"Band enabled"};
+    SubtleToggle bypass{"Bypass"}, enabled{"Band enabled"};
    #else
     SubtleToggle bypass{"Bypass"}, enabled{"Band enabled"};
    #endif

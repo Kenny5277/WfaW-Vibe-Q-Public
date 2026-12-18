@@ -12,7 +12,7 @@ inline juce::String exportVisualDesign(const VisualDesign& design)
         fields.getDynamicObject()->setProperty(visualFields[i].key, design.values[i]);
     juce::var profile(new juce::DynamicObject());
     profile.getDynamicObject()->setProperty("format", "wfaw-vibe-q-design");
-    profile.getDynamicObject()->setProperty("version", 1);
+    profile.getDynamicObject()->setProperty("version", 2);
     profile.getDynamicObject()->setProperty("visual", fields);
     return juce::JSON::toString(profile);
 }
@@ -25,12 +25,13 @@ inline std::optional<VisualDesign> importVisualDesign(const juce::String& text)
     const auto* object = profile.getDynamicObject();
     if (!object || object->getProperty("format").toString() != "wfaw-vibe-q-design") return {};
     const auto version = object->getProperty("version");
-    if (!version.isInt() || int(version) != 1) return {};
+    if (!version.isInt() || (int(version) != 1 && int(version) != 2)) return {};
     const auto fieldsValue = object->getProperty("visual");
     const auto* fields = fieldsValue.getDynamicObject();
-    if (!fields || fields->getProperties().size() != int(visualFields.size())) return {};
+    const auto count = int(version) == 1 ? static_cast<std::size_t>(VisualKey::dockHeight) : visualFields.size();
+    if (!fields || fields->getProperties().size() != int(count)) return {};
     VisualDesign result;
-    for (std::size_t i = 0; i < visualFields.size(); ++i)
+    for (std::size_t i = 0; i < count; ++i)
     {
         const auto& field = visualFields[i];
         const auto value = fields->getProperty(field.key);
@@ -51,7 +52,7 @@ inline juce::File designPreferenceFile()
 {
     if (visualPreferenceOverride() != juce::File{}) return visualPreferenceOverride();
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("WfaW/Vibe Q/Design Lab").getChildFile(developmentSlot).getChildFile("visual-v1.json");
+        .getChildFile("WfaW/Vibe Q/Design Lab").getChildFile(developmentSlot).getChildFile("visual-v2.json");
 }
 
 inline std::optional<VisualDesign> readVisualPreference(const juce::File& file)
@@ -97,8 +98,8 @@ public:
         };
         reset.onClick = [this]
         {
-            if (apply) apply(baselineDesign);
-            report("Restored 7D.3 visual defaults");
+            if (apply) apply(renaissanceDesign);
+            report("Restored Renaissance visual defaults");
         };
         addAndMakeVisible(close);
         for (auto* button : {&copy, &paste, &reset}) addAndMakeVisible(*button);
@@ -128,10 +129,10 @@ public:
             if (key == VisualKey::face || key == VisualKey::weight || key == VisualKey::ringInk || key == VisualKey::palette)
             {
                 const auto names = key == VisualKey::face ? juce::StringArray{"System sans", "Arial", "Verdana"}
-                    : key == VisualKey::weight ? juce::StringArray{"7D.3 mix", "Regular", "Bold"}
+                    : key == VisualKey::weight ? juce::StringArray{"Renaissance mix", "Regular", "Bold"}
                     : key == VisualKey::ringInk ? juce::StringArray{"White", "Model / band", "Soft gray"}
                     : juce::StringArray{"Classic Primary", "Artist's Pigments", "Sunset", "Modern Spectral",
-                                        "Primary Paintbox", "Expressionist"};
+                                        "Primary Paintbox", "Expressionist", "Analog Pigments"};
                 row.choice.setName(field.label);
                 row.choice.addItemList(names, 1);
                 row.choice.onChange = [this, i]
@@ -154,7 +155,7 @@ public:
                 rows.addAndMakeVisible(row.slider);
             }
         }
-        showDesign(baselineDesign);
+        showDesign(renaissanceDesign);
     }
 
     void showDesign(const VisualDesign& design)
@@ -247,7 +248,7 @@ private:
     };
     CloseButton close;
     juce::TextButton copy{"Copy Design Settings"}, paste{"Import Design Settings"},
-                     reset{"Reset to 7D.3 Defaults"};
+                     reset{"Reset to Renaissance Defaults"};
 };
 }
 #endif

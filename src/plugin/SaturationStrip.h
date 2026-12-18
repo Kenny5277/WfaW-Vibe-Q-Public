@@ -13,7 +13,8 @@ class Quiet : public juce::TextButton
 public:
     using TextButton::TextButton;
     juce::Colour accent{0xffffffff};
-    bool underline{}, dot{}, square{}, algorithm{}, flat{}, framed{}, muted{};
+    bool caption{};
+    bool underline{}, dot{}, activation{}, pigment{}, algorithm{}, flat{}, framed{}, muted{};
     int caret{};
     ui::VisualKey fontRole{ui::VisualKey::toolbarType};
     void paintButton(juce::Graphics& g,bool over,bool pressed) override
@@ -22,6 +23,31 @@ public:
         const auto& style = ui::visualDesign(*this);
         using Key = ui::VisualKey;
         const bool active=getToggleState();
+        if (caption && getWidth()<40)
+        {
+            g.setColour(accent.withAlpha(over || active ? 1.f : .45f));
+            g.fillEllipse(rect.withSizeKeepingCentre(5.f,5.f));
+            return;
+        }
+        if (activation)
+        {
+            ui::paintActivation(g,*this,accent,over || pressed);
+            return;
+        }
+        if (pigment)
+        {
+            const auto diameter=std::max(5.f,std::min(float(style.get(Key::swatch)),std::min(rect.getWidth(),rect.getHeight())-6.f));
+            const auto disc=rect.withSizeKeepingCentre(diameter,diameter);
+            const auto hover=over || pressed || hasKeyboardFocus(false);
+            g.setColour(accent.withAlpha(hover ? 1.f : muted ? .42f : active ? 1.f : .75f));
+            g.fillEllipse(disc);
+            if (active || hover)
+            {
+                g.setColour(active ? juce::Colour(0xffffefcb) : accent.brighter(.3f));
+                g.drawEllipse(disc.expanded(2.f),active ? 1.4f : 1.f);
+            }
+            return;
+        }
         if (framed && !over && !pressed && !active)
         {
             g.setColour(juce::Colour(0xff202024));
@@ -29,23 +55,23 @@ public:
             g.setColour(juce::Colour(0xff45454b));
             g.drawRoundedRectangle(rect.reduced(1),5,1.f);
         }
-        if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && !square && active)
+        if ((!flat && (over || pressed)) || hasKeyboardFocus(false) || (algorithm && active)
             || (framed && active))
         {
             g.setColour(algorithm && active ? accent.withAlpha(.14f) : juce::Colour(pressed ? 0xff404045 : 0xff252529));
             g.fillRoundedRectangle(rect.reduced(1),5);
         }
         g.setColour(isEnabled() ? (active || over ? accent : juce::Colour(0xffacacb4)) : juce::Colour(0xff55555c));
-        if (dot || square)
+        if (dot)
         {
-            const auto ink=active ? accent : algorithm ? accent.withAlpha(.47f) : juce::Colour(0xff626266);
-            g.setColour(ink);
-            const auto wanted = square ? float(style.get(Key::swatch)) : 7.f * style.ratio(Key::dot);
-            const auto size = std::min(wanted, float(std::min(getWidth(), getHeight()))-2.f);
-            if (size <= 0.f) return;
-            const auto mark=rect.withSizeKeepingCentre(size,size);
-            if (square) g.fillRoundedRectangle(mark,1);
-            else g.fillEllipse(mark);
+            const auto radius=std::min(7.f*style.ratio(Key::dot),.42f*std::min(rect.getWidth(),rect.getHeight()));
+            const auto centre=rect.getCentre();
+            juce::Path power;
+            power.addCentredArc(centre.x,centre.y,radius,radius,0.f,.65f,juce::MathConstants<float>::twoPi-.65f,true);
+            power.startNewSubPath(centre.x,centre.y-radius-1.f);
+            power.lineTo(centre.x,centre.y);
+            g.setColour(over ? juce::Colours::white : accent);
+            g.strokePath(power,juce::PathStrokeType(1.6f));
             return;
         }
         if (caret)
@@ -198,16 +224,15 @@ public:
             }
         };
         addChildComponent(compact);
-        enable.dot=true;
+        enable.activation=true;
         number.fontRole=route.fontRole=ui::VisualKey::panelType;
         enable.setTooltip("Enable or disable processor");
         enable.onClick=[this]
         {
-            const auto slot=index;
-            const bool turningOn=!active;
-            edit(slot,[](Region& r){r.enabled=!r.enabled;});
-            if (turningOn) choose(slot);
+            edit(index,[](Region& r){r.enabled=!r.enabled;});
         };
+        number.caption=true;
+        number.setTooltip("Select this panel without enabling processing");
         number.onClick=[this]{choose(index);};
         route.setTooltip("Stereo / Left / Right / Mid / Side");
         route.onClick=[this]
@@ -275,7 +300,7 @@ public:
             accent=ink; active=r.enabled; selected=focus;
             repaint();
         }
-        const auto label=r.enabled ? ink : juce::Colour(0xff77777c);
+        const auto label=r.enabled ? ink : juce::Colour(0xff989fa5);
         const auto textInk=r.enabled ? ui::visualTextInk(ink,5.5) : label;
         enable.colour(ink);
         number.colour(textInk);
@@ -286,13 +311,16 @@ public:
         percent.setColour(juce::Label::textColourId,textInk);
         for (unsigned i=0;i<swatches.size();++i)
         {
-            swatches[i].square=slot!=0;
+            swatches[i].pigment=true;
             swatches[i].muted=!r.enabled;
-            swatches[i].colour(r.enabled ? palette.ink(musicalModels[i]) : juce::Colour(0xff67676a));
+            swatches[i].colour(palette.ink(musicalModels[i]));
             swatches[i].setToggleState(r.model==musicalModels[i],juce::dontSendNotification);
         }
         enable.setToggleState(r.enabled,juce::dontSendNotification);
-        number.setButtonText(slot ? juce::String(slot).paddedLeft('0',2) : "Global");
+        enable.setButtonText(slot ? juce::String(slot).paddedLeft('0',2) : "GLOBAL");
+        number.setButtonText(slot ? compact.getText() : juce::String("Full range"));
+        number.setTitle("Select "+getName()+", "+compact.getText());
+        number.setTooltip(number.getTitle());
         number.setToggleState(focus,juce::dontSendNotification);
         constexpr const char* labels[]{"ST","L","R","M","S"};
         route.setButtonText(labels[unsigned(r.placement)]);
@@ -307,31 +335,25 @@ public:
         using Key = ui::VisualKey;
         const auto& style = ui::visualDesign(*this);
         const auto padding = style.get(Key::padding);
-        const auto sidePadding = index ? std::min(3+padding,std::max(2,(getWidth()-56)/2)) : 3+padding;
-        auto body = getLocalBounds().reduced(sidePadding,2+padding);
-        if (!index) body = body.reduced(std::min(style.get(Key::globalGap),std::max(0,(body.getWidth()-150)/2)),0);
-        auto head = body.removeFromTop(21);
-        const auto numberArea = index ? head.withTrimmedRight(18) : head;
-        const auto label = numberArea.withSizeKeepingCentre(std::min(numberArea.getWidth(),index ? 39 : 74),21);
-        enable.setBounds(label.withWidth(19));
-        number.setBounds(label.withTrimmedLeft(19));
+        const int sidePadding=index ? std::min(3+padding,std::max(1,(getWidth()-78)/2)) : 3+padding;
+        auto body=getLocalBounds().reduced(sidePadding,2+padding);
+        if (!index) body=body.reduced(std::min(style.get(Key::globalGap),std::max(0,(body.getWidth()-150)/2)),0);
+        auto head=body.removeFromTop(30);
         route.setVisible(index!=0);
-        route.setBounds(head.removeFromRight(18));
-        auto modelRow = body.removeFromTop(21).withSizeKeepingCentre(std::min(body.getWidth(),index ? 90 : 300),21);
-        const bool narrow = !index && modelRow.getWidth()<48*int(swatches.size());
-        compact.setVisible(narrow);
-        compact.setBounds(modelRow);
+        if (index) route.setBounds(head.removeFromRight(std::min(28,head.getWidth()/3)));
+        enable.setBounds(head.removeFromLeft(index ? std::min(42,head.getWidth()-12) : 84));
+        number.setBounds(head);
+        auto modelRow=body.removeFromTop(24).withSizeKeepingCentre(std::min(body.getWidth(),125),24);
         int remaining=int(swatches.size());
         for (auto& swatch : swatches)
-        {
-            swatch.setVisible(!narrow);
             swatch.setBounds(modelRow.removeFromLeft(modelRow.getWidth()/remaining--));
-        }
+        compact.setVisible(!index);
         hz.setVisible(index!=0); q.setVisible(index!=0);
         const auto row = ui::visualPanelRow(style);
         const auto extra = style.get(Key::panelHeight);
         body.removeFromTop(extra/2);
         hz.setBounds(body.removeFromTop(row));
+        compact.setBounds(hz.getBounds());
         drive.setBounds(body.removeFromTop(row));
         q.setBounds(body.removeFromTop(row));
         mix.setBounds(body.removeFromTop(14).withSizeKeepingCentre(std::max(0,std::min(body.getWidth()-8,index ? 135 : 200)),14));
@@ -342,11 +364,7 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        if (selected)
-        {
-            g.setColour(accent.withAlpha((active ? .13f : .07f) * ui::visualDesign(*this).ratio(ui::VisualKey::highlight)));
-            g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1.f),4.f);
-        }
+        ui::paintPanel(g,getLocalBounds(),ui::visualDesign(*this),accent,active,selected);
     }
     void mouseDown(const juce::MouseEvent&) override { choose(index); }
 };

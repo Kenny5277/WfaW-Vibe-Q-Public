@@ -90,7 +90,7 @@ if ($actual.Count -ne 19 -or (Compare-Object $expected $actual -CaseSensitive)) 
 Write-Hashes $bundle.FullName 'out/logs/bundle.sha256'
 
 $release = (New-Item -ItemType Directory -Path 'out/distribution').FullName
-$name = "WfaW-Vibe-Q_Phase-7E.5_Win64_Release_$($revision.Substring(0,7))"
+$name = "WfaW-Vibe-Q_Phase-8E_Win64_Release_$($revision.Substring(0,7))"
 $archive = Join-Path $release "$name.zip"
 Compress-Archive -LiteralPath $bundle.FullName -DestinationPath $archive
 if ((Get-Item -LiteralPath $archive).Length -gt 12MB) { throw 'Diagnostic ZIP exceeds 12 MiB' }
